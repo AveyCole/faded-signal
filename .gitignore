@@ -1,0 +1,9 @@
+# build output
+build/
+*.elf
+*.smdh
+*.map
+*.3dsx
+*.cia
+# third-party packaging tools (download makerom + bannertool into tools/)
+tools/
