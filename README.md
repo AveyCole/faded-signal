@@ -1,5 +1,7 @@
 # Faded Signal
 
+[Support on Ko-fi](https://ko-fi.com/aveycole) | [Buy Me a Coffee](https://buymeacoffee.com/aveycole)
+
 A hazy, tape-worn polysynth with a groovebox, for the New 3DS / New 2DS XL. It's inspired by
 the warped-cassette, Juno-chorus sound of 90s Scottish electronica.
 
@@ -178,3 +180,12 @@ happen on a background thread, so the audio never stutters while saving.
 | L / R | Set IN / OUT at the playhead |
 | D-Pad ↑↓ | Select a file |
 | START | Load the selected file |
+
+## Support
+<p align="center">
+  <img src="assets/cheddar-butt.jpg" width="260" alt="Gray and white cat yawning among dry oak leaves"><br>
+  <em>Cheddar Butt</em>
+</p>
+<p align="center">
+  <a href="https://ko-fi.com/aveycole">Support on Ko-fi</a> | <a href="https://buymeacoffee.com/aveycole">Buy Me a Coffee</a>
+</p>
