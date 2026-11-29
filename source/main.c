@@ -138,12 +138,20 @@ static bool audioOk = false;
 #define TOUCH_ID 200
 static int idNote[256];
 static int held[128];
+static void seqrec_on(int id, int note);   // SEQ REC (below): live play -> GROOVE
+static void seqrec_off(int id);
+static void seqrec_toggle(void);
+static void seqrec_undo(void);
+static void drawSeqRecStrip(void);
+static bool seqRec = false, recUndoOk = false;
+static int recLastStep = -1, recLastTrack = -1, recFlash = 0;
 
 static void noteOff(int id) {
 	if (idNote[id] < 0) return;
 	held[idNote[id]]--;
 	idNote[id] = -1;
 	synth_note_off(id);
+	seqrec_off(id);
 }
 static void noteOn(int id, int note) {
 	if (note < 0 || note > 127) return;
@@ -151,6 +159,7 @@ static void noteOn(int id, int note) {
 	idNote[id] = note;
 	held[note]++;
 	synth_note_on(id, note);
+	seqrec_on(id, note);
 }
 
 static int degreeNote(int d) {
@@ -233,7 +242,8 @@ static int lastStep = -1;
 // ---------------------------------------------------------------- groove state
 #define SAVE_DIR   "sdmc:/3ds/fadedsignal"
 #define SAVE_PATH  "sdmc:/3ds/fadedsignal/groove.gbx"
-#define SAVE_MAGIC 0x33475346u  // "FSG3" (64 steps, note lengths, kits)
+#define SAVE_MAGIC 0x34475346u  // "FSG4" (64 steps, note lengths, kits, played chords)
+#define SAVE_MAGIC_V3 0x33475346u  // "FSG3": loaded and converted
 #define P_LEN NUM_PARAMS          // 7th column on the GROOVE table: HEX/CHORD note length
 #define MASTER_ROW NUM_TRACKS
 
@@ -263,14 +273,48 @@ static void save_pattern(void) {
 	set_status(ok ? "SAVED TO SD" : "SAVE FAILED");
 }
 
+// the FSG3 layout (before played chords), for loading older saves
+typedef struct {
+	uint8_t steps[NUM_STEPS]; uint8_t vel[NUM_STEPS];
+	int16_t locks[NUM_STEPS][NUM_PARAMS]; uint8_t len[NUM_STEPS];
+} TrackStepsV3;
+typedef struct {
+	TrackStepsV3 tr[NUM_TRACKS];
+	uint8_t params[NUM_TRACKS][NUM_PARAMS]; uint8_t mute[NUM_TRACKS];
+	uint16_t tempo; uint8_t swing, master, pages; uint8_t defLen[NUM_TRACKS]; uint8_t kit;
+} PatternV3;
+
 static void load_pattern(void) {
 	FILE* fp = fopen(SAVE_PATH, "rb");
 	if (!fp) return;
-	SaveFile f;
-	if (fread(&f, sizeof(f), 1, fp) == 1 && f.magic == SAVE_MAGIC && f.size == sizeof(Pattern)) {
-		g_groove.pat = f.pat;
-		engine_sanitize(&g_groove.pat);
-		set_status("PATTERN LOADED");
+	u32 hdr[2];
+	if (fread(hdr, sizeof(hdr), 1, fp) == 1) {
+		if (hdr[0] == SAVE_MAGIC && hdr[1] == sizeof(Pattern)) {
+			static Pattern p;
+			if (fread(&p, sizeof(p), 1, fp) == 1) {
+				g_groove.pat = p;
+				engine_sanitize(&g_groove.pat);
+				set_status("PATTERN LOADED");
+			}
+		} else if (hdr[0] == SAVE_MAGIC_V3 && hdr[1] == sizeof(PatternV3)) {
+			static PatternV3 o;
+			if (fread(&o, sizeof(o), 1, fp) == 1) {
+				Pattern* P = &g_groove.pat;
+				memset(P, 0, sizeof(*P));
+				for (int t = 0; t < NUM_TRACKS; t++) {
+					memcpy(P->tr[t].steps, o.tr[t].steps, NUM_STEPS);
+					memcpy(P->tr[t].vel, o.tr[t].vel, NUM_STEPS);
+					memcpy(P->tr[t].locks, o.tr[t].locks, sizeof(o.tr[t].locks));
+					memcpy(P->tr[t].len, o.tr[t].len, NUM_STEPS);
+				}
+				memcpy(P->params, o.params, sizeof(o.params));
+				memcpy(P->mute, o.mute, sizeof(o.mute));
+				P->tempo = o.tempo; P->swing = o.swing; P->master = o.master; P->pages = o.pages;
+				memcpy(P->defLen, o.defLen, sizeof(o.defLen)); P->kit = o.kit;
+				engine_sanitize(P);
+				set_status("PATTERN LOADED");
+			}
+		}
 	}
 	fclose(fp);
 }
@@ -285,7 +329,10 @@ static void param_text(int t, int s, int p, char* out) {
 	}
 	int v = engine_param_get(&g_groove.pat, t, s, p);
 	if (engine_param_is_note(t, p)) engine_note_name(v, out);
-	else if (t == M_CHORD && p == P_SHAPE) snprintf(out, 10, "%s", engine_chord_name(v));
+	else if (t == M_CHORD && p == P_SHAPE) {
+		if (s >= 0 && g_groove.pat.tr[t].nv[s]) snprintf(out, 10, "PLAYED");
+		else snprintf(out, 10, "%s", engine_chord_name(v));
+	}
 	else sprintf(out, "%d", v);
 }
 
@@ -361,12 +408,18 @@ static void drawTopHex(void) {
 	txt(12, 168, 0.5f, CREAM, 0, "%s", playing);
 	if (g_groove.playing) txt(388, 168, 0.45f, CREAM, C2D_AlignRight, "GROOVE %d BPM", g_groove.pat.tempo);
 
+	if (seqRec || recFlash > 0) drawSeqRecStrip();
+
 	txt(12, 188, 0.5f, CREAM, 0, "%s %s   oct %d   %d bpm", noteNames[rootKey], scales[scaleIdx].name, octave, (int)g_bpm);
 	txt(240, 188, 0.5f, chordMode ? ORANGE : DIM, 0, "CHORDS");
 	txt(300, 188, 0.5f, sustain ? ORANGE : DIM, 0, "SUS");
 	txt(340, 188, 0.5f, beatOn ? ORANGE : DIM, 0, "BEAT");
-	txt(12, 214, 0.4f, RGBA(0xef, 0xe3, 0xc8, 0xb0), 0,
-		"D-Pad+ABXY play  L/R oct  ZL sus  ZR chords  SEL beat  START groove");
+	if (seqRec)
+		txt(12, 214, 0.4f, RGBA(0xef, 0xe3, 0xc8, 0xb0), 0,
+			"SEQ REC: one note -> HEX, notes together -> CHORD, hold = length");
+	else
+		txt(12, 214, 0.4f, RGBA(0xef, 0xe3, 0xc8, 0xb0), 0,
+			"D-Pad+ABXY play  L/R oct  ZL sus  ZR chords  SEL beat  START groove");
 }
 
 static void panel(void) { C2D_DrawRectSolid(6, 30, 0.63f, 388, 204, RGBA(0x2b, 0x22, 0x1d, 0xd8)); }
@@ -510,6 +563,7 @@ static void drawTabs(void) {
 	bool anyFx = false;
 	for (int i = 0; i < FX_COUNT; i++) if (g_fx_on[i]) anyFx = true;
 	if (anyFx) box(2 * tw + 4, 6, 6, 6, 0.25f, CREAM);
+	if (seqRec) box(4, 6, 6, 6, 0.25f, RGBA(0xd8, 0x4a, 0x3c, 0xff));   // SEQ REC is on
 	// REC: on every page
 	u32 rc = RGBA(0xd8, 0x4a, 0x3c, 0xff);
 	bool recOn = g_rec_state == REC_ON, armed = g_rec_state == REC_ARMED;
@@ -529,7 +583,11 @@ static void drawTabs(void) {
 
 static int touchSlider = -1;
 static int touchKey = -1;
-static int btnFlash[4];
+// button row: PRESET, SCALE, KEY, BEAT, SEQ REC, UNDO
+#define HB_N 6
+static const int HB_X[HB_N] = { 2, 60, 142, 190, 238, 290 };
+static const int HB_W[HB_N] = { 56, 80, 46, 46, 50, 28 };
+static int btnFlash[HB_N];
 
 static void sliderRect(int i, float* x, float* y, float* w) {
 	int col = i / 5, row = i % 5;
@@ -568,12 +626,17 @@ static void drawBottomHex(void) {
 	snprintf(keyLbl, sizeof(keyLbl), "KEY %s", noteNames[rootKey]);
 	snprintf(beatLbl, sizeof(beatLbl), "BEAT %s", beatOn ? "ON" : "OFF");
 	snprintf(scaleLbl, sizeof(scaleLbl), "< %s >", scales[scaleIdx].name);
-	const char* labels[4] = { "< PRESET >", scaleLbl, keyLbl, beatLbl };
-	for (int b = 0; b < 4; b++) {
-		u32 c = btnFlash[b] > 0 ? ORANGE : CELLB;
+	const char* labels[HB_N] = { "< PRESET >", scaleLbl, keyLbl, beatLbl, "SEQ REC", "UNDO" };
+	u32 recRed = RGBA(0xd8, 0x4a, 0x3c, 0xff);
+	bool blink = ((int)(frameT * 3)) & 1;
+	for (int b = 0; b < HB_N; b++) {
+		u32 c = btnFlash[b] > 0 ? ORANGE : CELLB, tc = CREAM;
 		if (b == 3 && beatOn) c = btnFlash[b] > 0 ? CREAM : RGBA(0x8f, 0x5a, 0x34, 0xff);
-		box(b * 80 + 2, BTN_Y, 76, BTN_H, 0.2f, c);
-		txt(b * 80 + 40, BTN_Y + 3, 0.38f, CREAM, C2D_AlignCenter, "%s", labels[b]);
+		if (b == 4 && seqRec) c = g_groove.playing && blink ? recRed : dimmed(recRed, 0.6f);
+		if (b == 5 && !recUndoOk) tc = DIM;
+		box(HB_X[b], BTN_Y, HB_W[b], BTN_H, 0.2f, c);
+		if (b == 4) box(HB_X[b] + 5, BTN_Y + 6, 6, 6, 0.25f, seqRec ? CREAM : recRed);
+		txt(HB_X[b] + HB_W[b] / 2 + (b == 4 ? 5 : 0), BTN_Y + 4, 0.33f, tc, C2D_AlignCenter, "%s", labels[b]);
 		if (btnFlash[b] > 0) btnFlash[b]--;
 	}
 
@@ -624,10 +687,13 @@ static void hexTouch(u32 kDown, u32 kHeld, u32 kUp) {
 				if (py >= y && py < y + SL_ROW_H && px >= x - 54 && px < x + w + 6) { touchSlider = i; break; }
 			}
 		} else if (py < KB_Y - 1) {
-			int b = px / 80; if (b > 3) b = 3;
-			bool left = (px % 80) < 40;
-			btnFlash[b] = 6;
-			if (b == 0) {
+			int b = HB_N - 1;
+			for (int i = 0; i < HB_N - 1; i++) if (px < HB_X[i + 1] - 1) { b = i; break; }
+			bool left = px < HB_X[b] + HB_W[b] / 2;
+			if (b != 4) btnFlash[b] = 6;
+			if (b == 4) seqrec_toggle();
+			else if (b == 5) seqrec_undo();
+			else if (b == 0) {
 				presetIdx = left ? (presetIdx + NPRESETS - 1) % NPRESETS : (presetIdx + 1) % NPRESETS;
 				loadPreset(presetIdx);
 			} else if (b == 1) scaleIdx = left ? (scaleIdx + NSCALES - 1) % NSCALES : (scaleIdx + 1) % NSCALES;
@@ -713,6 +779,8 @@ static void grow_pages(void) {
 		memcpy(&tr->steps[dst], &tr->steps[src], PAGE_STEPS);
 		memcpy(&tr->vel[dst], &tr->vel[src], PAGE_STEPS);
 		memcpy(&tr->len[dst], &tr->len[src], PAGE_STEPS);
+		memcpy(&tr->nv[dst], &tr->nv[src], PAGE_STEPS);
+		memcpy(&tr->iv[dst], &tr->iv[src], sizeof(tr->iv[0]) * PAGE_STEPS);
 		memcpy(&tr->locks[dst], &tr->locks[src], sizeof(tr->locks[0]) * PAGE_STEPS);
 	}
 	P->pages++;
@@ -735,6 +803,154 @@ static void clear_step(TrackSteps* tr, int s) {
 	for (int k = 0; k < NUM_PARAMS; k++) tr->locks[s][k] = LOCK_NONE;
 	tr->vel[s] = 100;
 	tr->len[s] = 0;
+	tr->nv[s] = 0;
+}
+
+// ---------------------------------------------------------------- SEQ REC: live play -> GROOVE
+// What you play on the HEX tab while the groove runs lands on the nearest step. A single note
+// goes to the HEX track; notes struck together (held buttons, or CHORDS mode) go to the CHORD
+// track as a played chord, the exact voicing. How long you hold it = the note's LEN. It overdubs:
+// only the steps you play on change. UNDO puts HEX and CHORD back as they were when SEQ REC went on.
+#define TAKES 8
+#define TAKE_N 16
+#define JOIN_MS 80          // notes struck this close together are one chord
+#define OUT_LATENCY_MS 24   // what you hear trails the engine by about three audio buffers
+typedef struct { bool open; int step; u64 t0; int n, held; int note[TAKE_N], id[TAKE_N]; } Take;
+static Take takes[TAKES];
+static TrackSteps recUndo[2];   // HEX, CHORD
+static void noteCover(int t, int base, bool* cover);
+
+static double step_sec(void) { return 60.0 / (g_groove.pat.tempo * 4.0); }
+
+// the step you are hearing now, rounded to the nearest one (-1 = groove stopped)
+static int heard_step(void) {
+	int32_t ph = g_groove.phase;
+	if (ph < 0) return -1;
+	int len = engine_length(&g_groove.pat);
+	double pos = ph / 1024.0 - (OUT_LATENCY_MS / 1000.0) / step_sec();
+	int s = (int)floor(pos + 0.5);
+	return ((s % len) + len) % len;
+}
+
+static void take_commit(Take* tk) {
+	tk->open = false;
+	Pattern* P = &g_groove.pat;
+	int len = engine_length(P), s = tk->step;
+	if (tk->n <= 0 || s >= len) return;
+	// sorted, distinct notes
+	int nn[TAKE_N], c = 0;
+	for (int i = 0; i < tk->n; i++) {
+		int v = tk->note[i], j = c;
+		bool dup = false;
+		for (int k = 0; k < c; k++) if (nn[k] == v) dup = true;
+		if (dup) continue;
+		while (j > 0 && nn[j - 1] > v) { nn[j] = nn[j - 1]; j--; }
+		nn[j] = v; c++;
+	}
+	double heldSec = (double)(svcGetSystemTick() - tk->t0) / SYSCLOCK_ARM11;
+	int steps = clampi((int)floor(heldSec / step_sec() + 0.5), 1, len);
+	int t = c == 1 ? M_HEX : M_CHORD;
+	TrackSteps* tr = &P->tr[t];
+	clear_step(tr, s);
+	tr->len[s] = (u8)steps;
+	tr->locks[s][P_PITCH] = (s16)clampi(nn[0], 12, 120);
+	if (t == M_CHORD) {
+		// more notes than a step holds: keep the lowest, and the top ones (the melody)
+		int keep = c > CHORD_MAX ? CHORD_MAX : c;
+		tr->nv[s] = (u8)keep;
+		tr->iv[s][0] = 0;
+		for (int k = 1; k < keep; k++) tr->iv[s][k] = (s8)clampi(nn[c - keep + k] - nn[0], -24, 48);
+	}
+	tr->steps[s] = 1;
+	// a quick tap rounded up to the next step: you already heard it, so don't play it again now
+	if (g_groove.playing && g_groove.step == (s + len - 1) % len) g_groove.skipOnce[t] = (s16)s;
+	recLastStep = s; recLastTrack = t; recFlash = 30;
+}
+
+static void seqrec_on(int id, int note) {
+	if (!seqRec) return;
+	int s = heard_step();
+	if (s < 0) return;
+	u64 now = svcGetSystemTick(), join = (u64)JOIN_MS * (SYSCLOCK_ARM11 / 1000);
+	Take* tk = NULL;
+	for (int i = 0; i < TAKES && !tk; i++)
+		if (takes[i].open && takes[i].n < TAKE_N && now - takes[i].t0 < join) tk = &takes[i];
+	if (!tk) {
+		for (int i = 0; i < TAKES && !tk; i++) if (!takes[i].open) tk = &takes[i];
+		if (!tk) return;
+		memset(tk, 0, sizeof(*tk));
+		tk->open = true; tk->step = s; tk->t0 = now;
+	}
+	tk->note[tk->n] = note; tk->id[tk->n] = id; tk->n++; tk->held++;
+}
+
+static void seqrec_off(int id) {
+	for (int i = 0; i < TAKES; i++) {
+		Take* tk = &takes[i];
+		if (!tk->open) continue;
+		for (int k = 0; k < tk->n; k++)
+			if (tk->id[k] == id) {
+				tk->id[k] = -1;
+				if (--tk->held <= 0) take_commit(tk);
+				return;
+			}
+	}
+}
+
+static void seqrec_toggle(void) {
+	seqRec = !seqRec;
+	if (seqRec) {
+		recUndo[0] = g_groove.pat.tr[M_HEX];
+		recUndo[1] = g_groove.pat.tr[M_CHORD];
+		recUndoOk = true;
+		if (!g_groove.playing) engine_set_playing(&g_groove, true);
+		set_status("SEQ REC: play along");
+	}
+}
+
+static void seqrec_undo(void) {
+	if (!recUndoOk) return;
+	for (int i = 0; i < TAKES; i++) takes[i].open = false;
+	g_groove.pat.tr[M_HEX] = recUndo[0];
+	g_groove.pat.tr[M_CHORD] = recUndo[1];
+	recLastStep = -1;
+	set_status("SEQ REC UNDONE");
+}
+
+// HEX tab top screen: the HEX and CHORD lanes of the page you're playing over
+static void drawSeqRecStrip(void) {
+	if (recFlash > 0) recFlash--;
+	const Pattern* P = &g_groove.pat;
+	int hs = heard_step(), len = engine_length(P);
+	int page = hs >= 0 ? hs / PAGE_STEPS : (recLastStep >= 0 ? recLastStep / PAGE_STEPS : 0);
+	int base = page * PAGE_STEPS;
+	const float X0 = 78, W = 19, Y0 = 131, LH = 14;
+	box(6, 112, 388, 50, 0.63f, RGBA(0x2b, 0x22, 0x1d, 0xd8));
+	u32 red = RGBA(0xd8, 0x4a, 0x3c, 0xff);
+	bool blink = ((int)(frameT * 3)) & 1;
+	if (seqRec) {
+		box(12, 117, 7, 7, 0.65f, g_groove.playing && blink ? red : dimmed(red, 0.6f));
+		txt(22, 114, 0.38f, CREAM, 0, "SEQ REC");
+	} else txt(12, 114, 0.38f, DIM, 0, "SEQ REC");
+	txt(386, 114, 0.36f, DIM, C2D_AlignRight, "PAGE %d/%d", page + 1, len / PAGE_STEPS);
+	static const int lanes[2] = { M_HEX, M_CHORD };
+	for (int l = 0; l < 2; l++) {
+		int t = lanes[l];
+		float y = Y0 + l * LH;
+		txt(X0 - 4, y - 1, 0.32f, DIM, C2D_AlignRight, "%s", engine_machine_name(t));
+		bool cover[PAGE_STEPS];
+		noteCover(t, base, cover);
+		for (int c = 0; c < PAGE_STEPS; c++) {
+			int s = base + c;
+			bool on = P->tr[t].steps[s];
+			u32 col = on ? TRACKC[t] : ((c / 4) % 2 ? CELLB : CELL);
+			if (on && t == M_CHORD && P->tr[t].nv[s]) col = LOCKC;   // a played chord
+			if (s == hs) col = on ? CREAM : dimmed(CREAM, 0.4f);
+			if (recFlash > 0 && s == recLastStep && t == recLastTrack && blink) col = red;
+			box(X0 + c * W + 1, y, W - 2, LH - 3, 0.65f, col);
+			if (!on && cover[c]) box(X0 + c * W, y + LH / 2 - 3, W, 3, 0.66f, dimmed(TRACKC[t], 0.7f));
+		}
+	}
 }
 
 static void drawPageBar(void) {
@@ -830,7 +1046,7 @@ static void drawRoll(void) {
 		int pitch = engine_param_get(P, t, s, P_PITCH);
 		u32 body = P->mute[t] ? dimmed(tc, 0.4f) : tc;
 		if (t == M_CHORD) {
-			int notes[5], n = engine_chord_notes(&g_groove, pitch, engine_param_get(P, t, s, P_SHAPE), notes);
+			int notes[CHORD_MAX], n = engine_step_chord(&g_groove, s, notes);
 			for (int k = 0; k < n; k++) {
 				int r = rollTop - notes[k];
 				if (r < 0 || r >= ROLL_ROWS || notes[k] == pitch) continue;
@@ -1052,6 +1268,7 @@ static void edit_value(int d) {
 		TrackSteps* tr = &P->tr[t];
 		int cur = engine_param_get(P, t, heldStep, p);
 		tr->locks[heldStep][p] = (s16)clampi(cur + d, lo, hi);
+		if (t == M_CHORD && p == P_SHAPE) tr->nv[heldStep] = 0;   // a SHAPE lock replaces a played chord
 		tr->steps[heldStep] = 1;
 		heldEdited = true;
 		if (!g_groove.playing) engine_audition(&g_groove, t, heldStep);

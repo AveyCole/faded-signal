@@ -36,7 +36,7 @@ You need the DSP firmware dump at `sd:/3ds/dspfirm.cdc`. If you don't have it, r
 | SELECT | The synth's own simple boom-bap loop |
 | START | Go to the GROOVE tab |
 | Circle Pad ←→ / ↑↓ | Pitch bend ±2 semitones / filter sweep (works on both tabs) |
-| Touch | Sliders, the < PRESET >, < SCALE > and KEY buttons (tap the left or right half), and a two-octave keyboard |
+| Touch | Sliders, the < PRESET >, < SCALE > and KEY buttons (tap the left or right half), BEAT, SEQ REC / UNDO, and a two-octave keyboard |
 
 **Scales (18):** Dorian, Aeolian, Ionian, Lydian, Mixolydian, Phrygian, Locrian, Harmonic
 Minor, Melodic Minor, Phrygian Dominant, Lydian Dominant, Hungarian Minor, Major Pentatonic,
@@ -44,6 +44,21 @@ Minor Pentatonic, Blues, Hirajoshi, In Sen, Whole Tone.
 
 **Sliders:** WAVE, DETUNE, CUTOFF, RESO, ENV, ATTACK, RELEASE, WOBBLE (tape wow and flutter),
 AGE (crush, hiss and crackle), SPACE (echo and reverb).
+
+### SEQ REC: record live play into the groove
+Tap **SEQ REC** on the HEX tab (it starts the groove if it's stopped) and play along. While it's on,
+the top screen shows the HEX and CHORD lanes of the page you're playing over.
+- **One note** goes to the **HEX** track, on the nearest step.
+- **Notes struck together** go to the **CHORD** track as a *played chord*. That's CHORDS mode (ZR),
+  or several buttons pressed at once. It stores the exact voicing you played (up to 6 notes; the
+  lowest is the step's PITCH), and the sequencer shows SHAPE = PLAYED. Changing that step's
+  PITCH transposes the whole voicing, and setting a SHAPE lock turns it back into a SHAPE chord.
+- **How long you hold** it becomes the note's LEN.
+- It **overdubs**: only the steps you play on change. Recording allows for the audio
+  delay, so notes land where you heard them.
+- **UNDO** puts HEX and CHORD back to how they were when you last turned SEQ REC on.
+
+Save with SELECT on the GROOVE tab as usual. Older saves load and convert automatically.
 
 ## GROOVE tab
 Tracks: KICK, SNARE, METAL, PERC, **HEX**, **CHORD**.

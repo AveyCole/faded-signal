@@ -17,12 +17,17 @@ enum { M_KICK, M_SNARE, M_METAL, M_PERC, M_HEX, M_CHORD };
 
 #define LOCK_NONE (-1)
 #define NUM_CHORD_TYPES 9   // last one = IN KEY (diatonic, follows the HEX tab's scale)
+#define CHORD_MAX 6         // notes in a played (recorded) chord
 
 typedef struct {
     uint8_t steps[NUM_STEPS];               // 0/1
     uint8_t vel[NUM_STEPS];                 // 1..127 (100 = normal)
     int16_t locks[NUM_STEPS][NUM_PARAMS];   // LOCK_NONE or 0..127
     uint8_t len[NUM_STEPS];                 // HEX/CHORD note length in steps (0 = track default)
+    // CHORD: a played chord, recorded live. nv > 0: the step plays PITCH + iv[0..nv-1]
+    // (the exact voicing you played) instead of the SHAPE chord. iv[0] = 0 (the lowest note).
+    uint8_t nv[NUM_STEPS];
+    int8_t  iv[NUM_STEPS][CHORD_MAX];
 } TrackSteps;
 
 typedef struct {
@@ -74,6 +79,8 @@ typedef struct {
     int   busHold;
     int   hexSlot, chordSlot;
     volatile int barHit;   // sample index in the last processed block where step 1 started (-1 = none)
+    volatile int32_t phase;               // playhead at the end of the last block: step * 1024 + fraction (-1 = stopped)
+    volatile int16_t skipOnce[NUM_TRACKS]; // step not to trigger the next time it comes round (-1 = none)
 } Engine;
 
 #define NUM_KITS 6
@@ -100,4 +107,5 @@ const char *engine_kit_name(int kit);
 void engine_apply_kit(Pattern *p, int kit);           // loads the kit's drum sounds
 float engine_decay_seconds(int decay);                // HEX/CHORD gate length
 int  engine_chord_notes(Engine *e, int root, int shape, int *out); // returns count (max 5)
+int  engine_step_chord(Engine *e, int step, int *out); // the CHORD track's notes at a step (max CHORD_MAX)
 void engine_note_name(int note, char *buf); // MIDI 60 = C4

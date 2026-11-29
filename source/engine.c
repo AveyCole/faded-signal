@@ -13,7 +13,7 @@ void synth_seq_release(int id);
 // synth voice ids used by the sequencer (round-robin so long notes can overlap)
 #define HEX_ID0    160   // 160..191
 #define HEX_IDS    32
-#define CHORD_ID0  202   // 202..241 (8 chords x 5 notes)
+#define CHORD_ID0  202   // 202..249 (8 chords x 6 notes)
 #define CHORD_SLOTS 8
 
 Engine g_groove;
@@ -137,7 +137,11 @@ void engine_sanitize(Pattern *p) {
     p->kit    = (uint8_t)clampi(p->kit, 0, NUM_KITS - 1);
     for (int t = 0; t < NUM_TRACKS; t++) {
         p->defLen[t] = (uint8_t)clampi(p->defLen[t], 1, NUM_STEPS);
-        for (int s = 0; s < NUM_STEPS; s++) p->tr[t].len[s] = (uint8_t)clampi(p->tr[t].len[s], 0, NUM_STEPS);
+        for (int s = 0; s < NUM_STEPS; s++) {
+            p->tr[t].len[s] = (uint8_t)clampi(p->tr[t].len[s], 0, NUM_STEPS);
+            p->tr[t].nv[s] = (uint8_t)clampi(p->tr[t].nv[s], 0, CHORD_MAX);
+            for (int k = 0; k < CHORD_MAX; k++) p->tr[t].iv[s][k] = (int8_t)clampi(p->tr[t].iv[s][k], -24, 48);
+        }
     }
     for (int t = 0; t < NUM_TRACKS; t++) {
         p->mute[t] = p->mute[t] ? 1 : 0;
@@ -199,6 +203,8 @@ void engine_init(Engine *e) {
     e->noise = 0x12345678u;
     e->step = -1;
     e->playReq = -1;
+    e->phase = -1;
+    for (int t = 0; t < NUM_TRACKS; t++) e->skipOnce[t] = -1;
     e->diaRoot = 2; e->diaN = 7;
     static const int dorian[7] = { 0, 2, 3, 5, 7, 9, 10 };
     for (int i = 0; i < 7; i++) e->diaIv[i] = dorian[i];
@@ -227,6 +233,18 @@ int engine_chord_notes(Engine *e, int root, int shape, int *out) {
     int n = 0;
     chord_notes(e, clampi(root, 24, 100), shape * NUM_CHORD_TYPES / 128, out, &n);
     return n;
+}
+
+int engine_step_chord(Engine *e, int s, int *out) {
+    const Pattern *p = &e->pat;
+    int root = engine_param_get(p, M_CHORD, s, P_PITCH);
+    int nv = (s >= 0 && s < NUM_STEPS) ? p->tr[M_CHORD].nv[s] : 0;
+    if (nv > 0) {   // a played chord: exactly the notes you played
+        if (nv > CHORD_MAX) nv = CHORD_MAX;
+        for (int k = 0; k < nv; k++) out[k] = clampi(root + p->tr[M_CHORD].iv[s][k], 12, 120);
+        return nv;
+    }
+    return engine_chord_notes(e, root, engine_param_get(p, M_CHORD, s, P_SHAPE), out);
 }
 
 static void chord_notes(Engine *e, int root, int type, int *out, int *n) {
@@ -264,12 +282,14 @@ static void trigger_synth(Engine *e, int t, int step, int *v, float velGain) {
         int id = HEX_ID0 + e->hexSlot; e->hexSlot = (e->hexSlot + 1) % HEX_IDS;
         synth_seq_note(id, clampi(v[P_PITCH], 12, 120), amp, gate, pan, bright, atk, rel);
     } else {
-        int notes[5], n = 0;
-        chord_notes(e, clampi(v[P_PITCH], 24, 100), v[P_SHAPE] * NUM_CHORD_TYPES / 128, notes, &n);
-        int base = CHORD_ID0 + e->chordSlot * 5; e->chordSlot = (e->chordSlot + 1) % CHORD_SLOTS;
+        int notes[CHORD_MAX], n = 0;
+        if (step >= 0 && e->pat.tr[M_CHORD].nv[step]) n = engine_step_chord(e, step, notes);
+        else chord_notes(e, clampi(v[P_PITCH], 24, 100), v[P_SHAPE] * NUM_CHORD_TYPES / 128, notes, &n);
+        int base = CHORD_ID0 + e->chordSlot * CHORD_MAX; e->chordSlot = (e->chordSlot + 1) % CHORD_SLOTS;
+        float g = n > 5 ? 0.5f : 0.55f;
         for (int k = 0; k < n; k++)
-            synth_seq_note(base + k, clampi(notes[k], 12, 120), amp * 0.55f, gate,
-                           pan + (k - 2) * 0.12f, bright, 1.0f, rel);
+            synth_seq_note(base + k, clampi(notes[k], 12, 120), amp * g, gate,
+                           pan + (k - (n - 1) * 0.5f) * 0.12f, bright, 1.0f, rel);
     }
 }
 
@@ -394,10 +414,13 @@ void engine_process(Engine *e, float *L, float *R, int frames) {
     if (req >= 0) {
         e->playReq = -1;
         e->playing = req == 1;
-        if (e->playing) { e->step = -1; e->countdown = 0.0; }
+        if (e->playing) {
+            e->step = -1; e->countdown = 0.0;
+            for (int t = 0; t < NUM_TRACKS; t++) e->skipOnce[t] = -1;
+        }
         else {
             for (int k = 0; k < HEX_IDS; k++) synth_seq_release(HEX_ID0 + k);
-            for (int k = 0; k < CHORD_SLOTS * 5; k++) synth_seq_release(CHORD_ID0 + k);
+            for (int k = 0; k < CHORD_SLOTS * CHORD_MAX; k++) synth_seq_release(CHORD_ID0 + k);
         }
     }
     for (int t = 0; t < NUM_TRACKS; t++)
@@ -417,8 +440,10 @@ void engine_process(Engine *e, float *L, float *R, int frames) {
                     e->pat.tr[e->queuedTrack] = e->queuedSteps;
                     e->queued = false;
                 }
-                for (int t = 0; t < NUM_TRACKS; t++)
+                for (int t = 0; t < NUM_TRACKS; t++) {
+                    if (e->skipOnce[t] == st) { e->skipOnce[t] = -1; continue; }   // just played live
                     if (e->pat.tr[t].steps[st] && !e->pat.mute[t]) engine_trigger(e, t, st);
+                }
                 e->countdown += step_length(e, st);
                 e->step = st;
             }
@@ -443,4 +468,9 @@ void engine_process(Engine *e, float *L, float *R, int frames) {
         L[i] += e->busL2 * mv * 0.75f;
         R[i] += e->busR2 * mv * 0.75f;
     }
+    if (e->playing && e->step >= 0) {
+        double f = 1.0 - e->countdown / step_length(e, e->step);
+        int fi = (int)(f * 1024.0); fi = clampi(fi, 0, 1023);
+        e->phase = e->step * 1024 + fi;
+    } else e->phase = -1;
 }
