@@ -20,6 +20,10 @@ stay on across all tabs.
 - **CIA:** copy `FadedSignal.cia` to your SD card and install it with FBI. It appears on the
   HOME Menu.
 - **3DSX:** copy `FadedSignal.3dsx` to `sd:/3ds/` and start it from the Homebrew Launcher.
+- **QR code:** in FBI, choose **Remote Install → Scan QR Code** and scan this. FBI downloads the CIA from the
+  latest release and installs it (the 3DS needs Wi-Fi).
+
+  <img src="docs/qr.png" width="200" alt="QR code: the latest FadedSignal.cia">
 
 You need the DSP firmware dump at `sd:/3ds/dspfirm.cdc`. If you don't have it, run **DSP1** once.
 
