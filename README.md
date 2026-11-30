@@ -16,6 +16,20 @@ Everything goes through the same chorus, echo, reverb, AGE and tape-wobble chain
 groove keeps playing when you switch to the HEX tab, so you can play over it. Latched FX
 stay on across all tabs.
 
+## New in 2.0: the FM-1 version's features
+- **Sounds:** the FM (2-operator) and DX (six operators, Legowelt's magic DX7 cart) engines, 95 presets in all.
+  On the HEX tab, an FM sound's WAVE is its ratio and ENV its FM depth; a DX sound's WAVE picks the patch.
+- **FM track:** a 7th GROOVE track. HEX, CHORD and FM can each play their own sound (SOUND column).
+- **15 kits,** including a **user kit**: put `KICK.wav`, `SNARE.wav`, `METAL.wav`, `PERC.wav` (and optionally `name.txt`) in
+  `sd:/3ds/fadedsignal/kit/`.
+- **Step settings:** CHANCE (1-99 %, or A:B loop conditions up to 8:8), VELO, NUDGE and RATCH on a held step;
+  each track's own CHANCE and SPEED (2X to 1/8). D-pad left/right goes past PAN to the second page of columns.
+- **Patterns A-D** with CHAIN and REPEAT: `< PAT A >` on GROOVE, or the MASTER row. A change waits for the pattern's end.
+- **SONGS:** hold SELECT on GROOVE. 8 slots, each with the sound, key, scale and all four patterns.
+- **Wi-Fi MIDI** (MASTER row, second page): RTP-MIDI, as macOS / iOS have built in and Windows has with rtpMIDI.
+  The 3DS shows up as "Faded Signal 3DS" (or add its IP, port 5004). MIDI in plays the keys; your keys and each track
+  (MIDI column, drums with their own NOTE) go out on their channels; MIDI clock goes out while the groove plays.
+
 ## Install
 - **CIA:** copy `FadedSignal.cia` to your SD card and install it with FBI. It appears on the
   HOME Menu.
