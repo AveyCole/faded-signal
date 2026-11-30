@@ -332,7 +332,7 @@ static void net_thread(void *arg) {
 	u8 buf[1500];
 	while (running) {
 		u64 t = svcGetSystemTick();
-		if (!myIp || t - lastIpCheck > SYSCLOCK_ARM11 * 3) {   // the network: up, down, a new address
+		if (!myIp || t - lastIpCheck > (u64)SYSCLOCK_ARM11 * 3) {   // the network: up, down, a new address
 			lastIpCheck = t;
 			u32 ip = (u32)gethostid();
 			static int zeros;   // (one 0 is a blip, not the network gone: a session survives it)
@@ -371,10 +371,10 @@ static void net_thread(void *arg) {
 		if (t >= nextAnnounce) {   // a few times quickly, then every half minute
 			mdns_announce();
 			announces++;
-			nextAnnounce = t + SYSCLOCK_ARM11 * (announces < 4 ? 1 : 30);
+			nextAnnounce = t + (u64)SYSCLOCK_ARM11 * (announces < 4 ? 1 : 30);
 		}
 		// a computer that went away without a goodbye: rtpMIDI syncs every 10 s or so
-		if (state == WM_CONNECTED && t - lastHeard > SYSCLOCK_ARM11 * 60) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; }
+		if (state == WM_CONNECTED && t - lastHeard > (u64)SYSCLOCK_ARM11 * 60) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; }
 		svcSleepThread(1000000LL);   // 1 ms
 	}
 }
