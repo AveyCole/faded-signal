@@ -60,6 +60,13 @@ static bool ring_get(Ring *q, u8 *m) {
 
 void wm_send(u8 st, u8 d1, u8 d2)       { if (state == WM_CONNECTED) ring_put(&outMain, st, d1, d2); }
 void wm_send_audio(u8 st, u8 d1, u8 d2) { if (state == WM_CONNECTED) ring_put(&outAudio, st, d1, d2); }
+static LightLock anyLock = 1;   // (unlocked: LightLock_Init's value)
+void wm_send_any(u8 st, u8 d1, u8 d2) {
+	if (state != WM_CONNECTED) return;
+	LightLock_Lock(&anyLock);
+	ring_put(&outMain, st, d1, d2);
+	LightLock_Unlock(&anyLock);
+}
 bool wm_poll(u8 msg[3]) { return ring_get(&in, msg); }
 
 wm_state_t wm_state(void) { return state; }
@@ -89,7 +96,8 @@ static int udp_socket(u16 port) {
 	struct sockaddr_in a; memset(&a, 0, sizeof(a));
 	a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = INADDR_ANY;
 	if (bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { close(fd); return -1; }
-	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+	int fl = fcntl(fd, F_GETFL, 0);   // (non-blocking twice over: the flag, and MSG_DONTWAIT on every read)
+	fcntl(fd, F_SETFL, (fl < 0 ? 0 : fl) | O_NONBLOCK);
 	return fd;
 }
 
@@ -117,8 +125,8 @@ static void on_packet(int fd, const u8 *b, int n, const struct sockaddr_in *from
 				int l = n - 16; if (l > (int)sizeof(peerName) - 1) l = sizeof(peerName) - 1;
 				if (l > 0) { memcpy(peerName, b + 16, l); peerName[l] = 0; } else strcpy(peerName, "computer");
 			} else {
-				peerData = *from; haveData = haveCtrl && ssrc == peerSsrc;
-				if (!haveCtrl) { peerSsrc = ssrc; peerToken = token; haveData = true; }
+				peerData = *from; haveData = true;   // (the data port's invitation: connected, whatever came first)
+				if (!haveCtrl || ssrc != peerSsrc) { peerSsrc = ssrc; peerToken = token; }
 			}
 			session_reply(fd, from, "OK", token);
 			if (haveData) { state = WM_CONNECTED; lastHeard = svcGetSystemTick(); seq = (u16)mySsrc; }
@@ -139,6 +147,7 @@ static void on_packet(int fd, const u8 *b, int n, const struct sockaddr_in *from
 	}
 	if (data && n >= 13 && (b[0] & 0xC0) == 0x80 && (b[1] & 0x7F) == 0x61) {   // RTP-MIDI
 		lastHeard = svcGetSystemTick();
+		if (state != WM_CONNECTED) { peerData = *from; haveData = true; state = WM_CONNECTED; }   // (MIDI from a session we missed the start of)
 		int p = 12 + (b[0] & 0x0F) * 4;
 		if (b[0] & 0x10) {   // a header extension
 			if (p + 4 > n) return;
@@ -335,18 +344,18 @@ static void net_thread(void *arg) {
 		struct sockaddr_in from; socklen_t fl;
 		int r;
 		for (int k = 0; k < 16; k++) {
-			fl = sizeof(from); r = recvfrom(fdCtrl, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+			fl = sizeof(from); r = recvfrom(fdCtrl, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
 			if (r <= 0) break;
 			on_packet(fdCtrl, buf, r, &from, false);
 		}
 		for (int k = 0; k < 32; k++) {
-			fl = sizeof(from); r = recvfrom(fdData, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+			fl = sizeof(from); r = recvfrom(fdData, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
 			if (r <= 0) break;
 			on_packet(fdData, buf, r, &from, true);
 		}
 		if (fdMdns >= 0)
 			for (int k = 0; k < 8; k++) {
-				fl = sizeof(from); r = recvfrom(fdMdns, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+				fl = sizeof(from); r = recvfrom(fdMdns, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
 				if (r <= 0) break;
 				mdns_input(buf, r);
 			}

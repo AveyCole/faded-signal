@@ -23,6 +23,8 @@ const char *wm_peer(void);            // the connected computer's name ("" if no
 // a 1-3 byte message out (status first): from the main thread / from the audio thread
 void wm_send(uint8_t st, uint8_t d1, uint8_t d2);
 void wm_send_audio(uint8_t st, uint8_t d1, uint8_t d2);
+// from any thread (a lock, held for a moment): for code that sends from more than one
+void wm_send_any(uint8_t st, uint8_t d1, uint8_t d2);
 
 // the next message in (true if there was one): msg[0] status, msg[1], msg[2] data. SysEx is skipped.
 bool wm_poll(uint8_t msg[3]);
