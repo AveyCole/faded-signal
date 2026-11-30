@@ -38,6 +38,7 @@ static u16 seq;
 static u64 lastHeard;     // ticks: the last packet from the peer
 static u32 nCtrl, nData, nIn, nMidi;   // (the status line's counters: what arrived)
 static char lastCmd[3] = "--";
+static void release_in(void);
 
 // ---------------------------------------------------------------- queues (single producer, single consumer each)
 #define QN 512
@@ -136,7 +137,7 @@ static void on_packet(int fd, const u8 *b, int n, const struct sockaddr_in *from
 			nIn++;
 			if (haveData) { state = WM_CONNECTED; lastHeard = svcGetSystemTick(); seq = (u16)mySsrc; }
 		} else if (c0 == 'B' && c1 == 'Y' && n >= 16) {   // the end
-			if (get32(b + 12) == peerSsrc) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; }
+			if (get32(b + 12) == peerSsrc) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; release_in(); }
 		} else if (c0 == 'C' && c1 == 'K' && n >= 36 && data) {   // clock sync: answer their first
 			lastHeard = svcGetSystemTick();
 			if (b[8] == 0) {
@@ -175,6 +176,8 @@ static int data_len(u8 st) {
 	}
 }
 
+static void release_in(void);
+static void parse_journal(const u8 *b, int n);
 static void parse_midi(const u8 *b, int n) {
 	int p = 0;
 	u8 flags = b[p];
@@ -208,6 +211,51 @@ static void parse_midi(const u8 *b, int n) {
 		for (int k = 0; k < dl && p < end; k++) d[k] = b[p++] & 0x7F;
 		ring_put(&in, st, d[0], d[1]);
 	}
+	if (flags & 0x40) parse_journal(b + end, n - end);
+}
+
+// the recovery journal (RFC 6295) after the commands: the sender's record of each channel's notes. Its chapter N
+// lists the notes whose last word was a note-off; a lost note-off is put right by sending ours for them (an app does
+// nothing with a note-off for a note it isn't playing). Only chapter N is read: the others are skipped.
+static void parse_journal(const u8 *b, int n) {
+	if (n < 3) return;
+	int p = 3, chans = (b[0] & 0x0F) + 1;
+	if (b[0] & 0x40) {   // Y: a system journal first
+		if (p + 2 > n) return;
+		p += ((b[p] & 0x03) << 8) | b[p + 1];
+	}
+	if (!(b[0] & 0x20)) return;   // A: no channel journals
+	for (int c = 0; c < chans && p + 3 <= n; c++) {   // a channel: S CHAN(4) H LENGTH(10), then the chapters' bits
+		int ch = (b[p] >> 3) & 0x0F, clen = ((b[p] & 0x03) << 8) | b[p + 1], end = p + clen;
+		u8 map = b[p + 2];
+		int q = p + 3;
+		if (clen < 3 || end > n) return;
+		if (map & 0x20) { p = end; continue; }   // M (its length is work to find): the channel is skipped
+		if (map & 0x80) q += 3;                  // P
+		if (map & 0x40) { if (q >= end) return; q += 1 + 2 * ((b[q] & 0x7F) + 1); }   // C
+		if (map & 0x10) q += 2;                  // W
+		if ((map & 0x08) && q + 2 <= end) {      // N
+			int logs = b[q] & 0x7F, low = b[q + 1] >> 4, high = b[q + 1] & 0x0F;
+			if (logs == 127 && low == 15 && high == 0) logs = 128;
+			q += 2 + 2 * logs;
+			if (low <= high)
+				for (int i = 0; i <= high - low && q + i < end; i++)
+					for (int k = 0; k < 8; k++)
+						if (b[q + i] & (0x80 >> k)) ring_put(&in, (u8)(0x80 | ch), (u8)((low + i) * 8 + k), 0);
+		}
+		p = end;
+	}
+}
+
+#define REP_N 64
+static struct { u8 st, note, times; u32 due; } rep[REP_N];
+static int repN;
+static u32 sendTick;   // send_queued's calls: about one a millisecond
+
+// the session's end: every note that came in is let go (All Notes Off on every channel), and the repeats forgotten
+static void release_in(void) {
+	for (int ch = 0; ch < 16; ch++) ring_put(&in, (u8)(0xB0 | ch), 123, 0);
+	repN = 0;
 }
 
 static void send_queued(void) {
@@ -220,9 +268,23 @@ static void send_queued(void) {
 	put32(pk + n, mySsrc); n += 4;
 	int hdr = n; n += 2;   // the command section's header (long form)
 	u8 m[3];
-	for (int pass = 0; pass < 2; pass++) {
-		Ring *q = pass ? &outMain : &outAudio;
-		while (n < (int)sizeof(pk) - 8 && ring_get(q, m)) {
+	sendTick++;
+	for (int pass = 0; pass < 3; pass++) {
+		Ring *q = pass == 1 ? &outMain : &outAudio;
+		while (n < (int)sizeof(pk) - 8) {
+			if (pass < 2) {
+				if (!ring_get(q, m)) break;
+				// a note-off: said twice more, 8 and 30 ms on (a lost one would leave the note stuck; another is harmless)
+				if (((m[0] & 0xF0) == 0x80 || ((m[0] & 0xF0) == 0x90 && !m[2])) && repN < REP_N) {
+					rep[repN].st = (u8)(0x80 | (m[0] & 0x0F)); rep[repN].note = m[1]; rep[repN].due = sendTick + 8; rep[repN].times = 2; repN++;
+				}
+			} else {
+				int i = 0;
+				while (i < repN && rep[i].due > sendTick) i++;
+				if (i >= repN) break;
+				m[0] = rep[i].st; m[1] = rep[i].note; m[2] = 0;
+				if (--rep[i].times) rep[i].due = sendTick + 22; else rep[i] = rep[--repN];
+			}
 			if (cnt) pk[n++] = 0x00;   // the delta time: now
 			pk[n++] = m[0];
 			int dl = data_len(m[0]);
@@ -374,7 +436,7 @@ static void net_thread(void *arg) {
 			nextAnnounce = t + (u64)SYSCLOCK_ARM11 * (announces < 4 ? 1 : 30);
 		}
 		// a computer that went away without a goodbye: rtpMIDI syncs every 10 s or so
-		if (state == WM_CONNECTED && t - lastHeard > (u64)SYSCLOCK_ARM11 * 60) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; }
+		if (state == WM_CONNECTED && t - lastHeard > (u64)SYSCLOCK_ARM11 * 60) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; release_in(); }
 		svcSleepThread(1000000LL);   // 1 ms
 	}
 }
