@@ -36,6 +36,8 @@ static struct sockaddr_in peerCtrl, peerData;
 static bool haveCtrl, haveData;
 static u16 seq;
 static u64 lastHeard;     // ticks: the last packet from the peer
+static u32 nCtrl, nData, nIn, nMidi;   // (the status line's counters: what arrived)
+static char lastCmd[3] = "--";
 
 // ---------------------------------------------------------------- queues (single producer, single consumer each)
 #define QN 512
@@ -116,8 +118,10 @@ static void session_reply(int fd, const struct sockaddr_in *to, const char *cmd,
 static void parse_midi(const u8 *b, int len);
 
 static void on_packet(int fd, const u8 *b, int n, const struct sockaddr_in *from, bool data) {
+	if (data) nData++; else nCtrl++;
 	if (n >= 4 && b[0] == 0xFF && b[1] == 0xFF) {
 		char c0 = b[2], c1 = b[3];
+		lastCmd[0] = c0; lastCmd[1] = c1;
 		if (c0 == 'I' && c1 == 'N' && n >= 16) {          // an invitation
 			u32 token = get32(b + 8), ssrc = get32(b + 12);
 			if (!data) {
@@ -129,6 +133,7 @@ static void on_packet(int fd, const u8 *b, int n, const struct sockaddr_in *from
 				if (!haveCtrl || ssrc != peerSsrc) { peerSsrc = ssrc; peerToken = token; }
 			}
 			session_reply(fd, from, "OK", token);
+			nIn++;
 			if (haveData) { state = WM_CONNECTED; lastHeard = svcGetSystemTick(); seq = (u16)mySsrc; }
 		} else if (c0 == 'B' && c1 == 'Y' && n >= 16) {   // the end
 			if (get32(b + 12) == peerSsrc) { haveCtrl = haveData = false; peerName[0] = 0; state = WM_WAITING; }
@@ -153,6 +158,7 @@ static void on_packet(int fd, const u8 *b, int n, const struct sockaddr_in *from
 			if (p + 4 > n) return;
 			p += 4 + ((b[p + 2] << 8 | b[p + 3]) * 4);
 		}
+		nMidi++;
 		if (p < n) parse_midi(b + p, n - p);
 	}
 }
@@ -329,7 +335,9 @@ static void net_thread(void *arg) {
 		if (!myIp || t - lastIpCheck > SYSCLOCK_ARM11 * 3) {   // the network: up, down, a new address
 			lastIpCheck = t;
 			u32 ip = (u32)gethostid();
-			if (ip != myIp) {
+			static int zeros;   // (one 0 is a blip, not the network gone: a session survives it)
+			zeros = ip ? 0 : zeros + 1;
+			if (ip != myIp && (ip || zeros > 3)) {
 				myIp = ip;
 				if (ip) {
 					struct in_addr a; a.s_addr = ip;
@@ -420,4 +428,10 @@ void wm_stop(void) {
 	peerName[0] = 0;
 	if (socOk) { socExit(); free(socBuf); socBuf = NULL; socOk = false; }
 	state = WM_OFF;
+}
+
+const char *wm_debug(void) {
+	static char s[72];
+	snprintf(s, sizeof(s), "rx ctl %lu dat %lu  inv %lu  midi %lu  last %s", (unsigned long)nCtrl, (unsigned long)nData, (unsigned long)nIn, (unsigned long)nMidi, lastCmd);
+	return s;
 }

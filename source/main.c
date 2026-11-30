@@ -738,7 +738,7 @@ static void drawTopSeq(void) {
 		if (selParam >= MC_MIN) {
 			if (!wifiOn) txt(14, hy, 0.38f, DIM, 0, "WI-FI MIDI: turn it on, then add the 3DS in rtpMIDI / Audio MIDI Setup");
 			else if (wm_state() == WM_CONNECTED) txt(14, hy, 0.38f, TEAL, 0, "CONNECTED to %s   (3DS %s)", wm_peer(), wm_ip());
-			else if (wm_ip()[0]) txt(14, hy, 0.38f, CREAM, 0, "WAITING: \"%s\" or %s port %d", APP_NAME, wm_ip(), WM_PORT);
+			else if (wm_ip()[0]) { txt(14, hy, 0.36f, CREAM, 0, "WAITING: %s port %d", wm_ip(), WM_PORT); txt(14, hy + 9, 0.32f, DIM, 0, "%s", wm_debug()); }
 			else txt(14, hy, 0.38f, WARN, 0, "WI-FI MIDI: %s", wm_state_text());
 		} else if (selParam == MC_PAT || selParam == MC_CHAIN || selParam == MC_REP)
 			txt(14, hy, 0.38f, DIM, 0, "PATTERN changes at the pattern's end while playing; a new one starts as a copy");

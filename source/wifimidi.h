@@ -18,7 +18,8 @@ void wm_stop(void);
 wm_state_t wm_state(void);
 const char *wm_state_text(void);      // "OFF", "NO WI-FI", "WAITING", "CONNECTED", ...
 const char *wm_ip(void);              // the 3DS's address ("" if none)
-const char *wm_peer(void);            // the connected computer's name ("" if none)
+const char *wm_peer(void);
+const char *wm_debug(void);           // what has arrived (packets on each port, invitations, MIDI): for the status line            // the connected computer's name ("" if none)
 
 // a 1-3 byte message out (status first): from the main thread / from the audio thread
 void wm_send(uint8_t st, uint8_t d1, uint8_t d2);
