@@ -8,6 +8,7 @@
 #include "engine.h"
 #include "fx.h"
 #include "rec.h"
+#include "dx3ds.h"
 
 #define NVOICES 16
 #define BLOCK   32
@@ -18,6 +19,9 @@ volatile float g_param[P_COUNT];
 volatile float g_sub = 0.3f, g_chorus = 0.7f, g_sus = 0.8f, g_decay = 1.0f, g_bpm = 86.0f;
 volatile float g_bend = 0.0f, g_cutmod = 0.0f;
 volatile int   g_beat_on = 0;
+volatile int   g_eng = ENG_ANALOG;
+volatile int   g_lane_preset[NUM_BANKS] = { -1, -1, -1, -1 };
+volatile float g_live_amp = 1.0f;
 
 float g_scope[SCOPE_N];
 volatile int   g_scope_pos = 0;
@@ -38,6 +42,16 @@ static inline float softclip(float x) {
 	return x * (27.0f + x2) / (27.0f + 9.0f * x2);
 }
 
+// a sine over one cycle (0..1), from a table (FM: four of them a sample, every voice)
+#define SIN_N 1024
+static float sinTab[SIN_N + 1];
+static inline float sin1(float x) {
+	x -= floorf(x);
+	float f = x * SIN_N; int i = (int)f; float fr = f - (float)i;
+	return sinTab[i] + (sinTab[i + 1] - sinTab[i]) * fr;
+}
+static const float FM_RATIO[12] = { 0.5f, 1, 1.5f, 2, 2.5f, 3, 3.5f, 4, 5, 6, 7, 9 };
+
 static inline float blep(float t, float dt) {
 	if (t < dt) { t /= dt; return t + t - t * t - 1.0f; }
 	if (t > 1.0f - dt) { t = (t - 1.0f) / dt; return t * t + t + t + 1.0f; }
@@ -45,21 +59,21 @@ static inline float blep(float t, float dt) {
 }
 
 // ---------------------------------------------------------------- events
-typedef struct { u8 type, id, note, pad; } Ev;
+typedef struct { u8 type, note; u16 id; } Ev;   // id: the keys' 1..255, MIDI in's 1000 + note
 enum { EV_ON = 1, EV_OFF, EV_SUS_ON, EV_SUS_OFF, EV_ALL_OFF };
 #define EVN 256
 static Ev evq[EVN];
 static volatile u32 evW = 0, evR = 0;
 
-static void push(u8 t, u8 id, u8 n) {
+static void push(u8 t, u16 id, u8 n) {
 	u32 w = evW, nw = (w + 1) & (EVN - 1);
 	if (nw == evR) return; // full, drop
 	evq[w].type = t; evq[w].id = id; evq[w].note = n;
 	__sync_synchronize();
 	evW = nw;
 }
-void synth_note_on(int id, int note) { push(EV_ON, (u8)id, (u8)note); }
-void synth_note_off(int id)          { push(EV_OFF, (u8)id, 0); }
+void synth_note_on(int id, int note) { push(EV_ON, (u16)id, (u8)note); }
+void synth_note_off(int id)          { push(EV_OFF, (u16)id, 0); }
 void synth_sustain(bool on)          { push(on ? EV_SUS_ON : EV_SUS_OFF, 0, 0); }
 void synth_all_off(void)             { push(EV_ALL_OFF, 0, 0); }
 
@@ -73,6 +87,8 @@ typedef struct {
 	float ic1, ic2;
 	float gL, gR;
 	float amp, bright, atkMul, relMul, gate;   // groove-sequenced notes; gate < 0 = held manually
+	float ph4, ph5;   // FM: the modulators
+	int bank, note;   // the sound it plays (0 the keys', 1 HEX, 2 CHORD, 3 FM track)
 } Voice;
 
 static Voice voices[NVOICES];
@@ -98,14 +114,16 @@ static Voice* v_note_on(int id, int note) {
 		v->ph1 = urand(); v->ph2 = urand(); v->ph3 = urand();
 		v->drift = 0.0f;
 	}
-	v->active = 1; v->id = id; v->stage = 0; v->sustained = 0;
+	v->active = 1; v->id = id; v->stage = 0; v->sustained = 0; v->bank = 0; v->note = note;
+	fs_dx_on((u32)best);   // (DX: the patch from silence)
 	v->start = ++voiceCounter;
 	v->freq = 440.0f * powf(2.0f, (note - 69) / 12.0f);
 	v->slop = 1.0f + frand() * 0.0025f;          // analog tuning slop (~±4 cents)
 	v->driftT = frand() * 0.0015f;
 	float pan = ((best & 1) ? 0.3f : -0.3f) * (0.5f + 0.5f * urand());
 	v->gL = 1.0f - pan; v->gR = 1.0f + pan;
-	v->amp = 1.0f; v->bright = 0.0f; v->atkMul = 1.0f; v->relMul = 1.0f; v->gate = -1.0f;
+	v->ph4 = v->ph1; v->ph5 = v->ph2;
+	v->amp = g_live_amp; v->bright = 0.0f; v->atkMul = 1.0f; v->relMul = 1.0f; v->gate = -1.0f;
 	return v;
 }
 
@@ -127,9 +145,10 @@ void synth_seq_release(int id) {
 	}
 }
 
-void synth_seq_note(int id, int note, float amp, float gateSec, float pan, float bright, float atkMul, float relMul) {
+void synth_seq_note(int id, int note, float amp, float gateSec, float pan, float bright, float atkMul, float relMul, int bank) {
 	synth_seq_release(id);
 	Voice* v = v_note_on(id, note);
+	v->bank = bank >= 0 && bank < NUM_BANKS ? bank : 0;
 	v->amp = amp; v->bright = bright; v->atkMul = atkMul; v->relMul = relMul;
 	v->gate = gateSec * SR;
 	pan = pan < -0.95f ? -0.95f : (pan > 0.95f ? 0.95f : pan);
@@ -211,6 +230,7 @@ static float pwmPh = 0.0f;
 static float lvl = 0.0f;
 
 void synth_init(void) {
+	for (int i = 0; i <= SIN_N; i++) sinTab[i] = sinf(TWO_PI * i / SIN_N);
 	memset(voices, 0, sizeof(voices));
 	for (int i = 0; i < NVOICES; i++) voices[i].id = -1;
 	fx_init();
@@ -231,72 +251,119 @@ static void render_block(s16* out, int n) {
 	// groove sequencer first: its HEX/CHORD steps start synth voices for this block
 	engine_process(&g_groove, drmL, drmR, n);
 
-	const float wave   = g_param[P_WAVE];
-	const float detune = g_param[P_DETUNE];
-	const float cutoff = g_param[P_CUTOFF];
-	const float reso   = g_param[P_RESO];
-	const float envAmt = g_param[P_ENVAMT];
-	const float att    = 0.003f + g_param[P_ATTACK] * g_param[P_ATTACK] * 4.0f;
-	const float rel    = 0.03f + g_param[P_RELEASE] * g_param[P_RELEASE] * 6.0f;
 	const float wob    = g_param[P_WOBBLE];
 	const float age    = g_param[P_AGE];
 	const float space  = g_param[P_SPACE];
-	const float sub    = g_sub, chorus = g_chorus, sus = g_sus;
+	const float chorus = g_chorus;
 	const float beatBpm = g_bpm < 60.0f ? 60.0f : g_bpm;
 	const float bpm    = g_groove.playing ? (float)g_groove.pat.tempo : beatBpm; // echo sync
-
-	const float aC = 1.0f - expf(-1.0f / (att * SR));
-	const float dC = 1.0f - expf(-1.0f / (g_decay * SR));
-	const float rC = expf(-1.0f / (rel * SR));
-	const float bendR = exp2f(g_bend / 12.0f);
-	const float detR  = exp2f(detune * 30.0f / 1200.0f);   // up to 30 cents
-	const float cutBase = 40.0f * exp2f(cutoff * 8.5f);
-	const float k = 2.0f - 1.94f * reso;
+	const float bendR  = exp2f(g_bend / 12.0f);
+	const int32_t bend12 = (int32_t)(g_bend * 4096.0f);
 	const float cutmod = g_cutmod;
 
 	pwmPh += n * 0.27f / SR; if (pwmPh >= 1.0f) pwmPh -= 1.0f;
 	const float pw = 0.5f + 0.32f * sinf(TWO_PI * pwmPh);
 
+	// --- the four sounds: the keys', and the HEX / CHORD / FM tracks' own (or the keys' while they have none)
+	typedef struct { float wave, sub, sus, att, rel, aC, dC, rC, detR, cutBase, k, envAmt, ratio, depth; int eng, dxi, fmAmt; } Bank;
+	Bank bk[NUM_BANKS];
+	for (int b = 0; b < NUM_BANKS; b++) {
+		int pi = b ? g_lane_preset[b] : -1;
+		const Preset* pr = (pi >= 0 && pi < NPRESETS) ? &presets[pi] : NULL;
+		float p[P_COUNT];
+		for (int k = 0; k < P_COUNT; k++) p[k] = pr ? pr->p[k] : g_param[k];
+		float dec = pr ? pr->decay : g_decay;
+		Bank* B = &bk[b];
+		B->eng = pr ? pr->eng : g_eng;
+		B->wave = p[P_WAVE]; B->sub = pr ? pr->sub : g_sub; B->sus = pr ? pr->sus : g_sus;
+		B->att = 0.003f + p[P_ATTACK] * p[P_ATTACK] * 4.0f;
+		B->rel = 0.03f + p[P_RELEASE] * p[P_RELEASE] * 6.0f;
+		B->aC = 1.0f - expf(-1.0f / (B->att * SR));
+		B->dC = 1.0f - expf(-1.0f / (dec * SR));
+		B->rC = expf(-1.0f / (B->rel * SR));
+		B->detR = exp2f(p[P_DETUNE] * 30.0f / 1200.0f);   // up to 30 cents
+		B->cutBase = 40.0f * exp2f(p[P_CUTOFF] * 8.5f);
+		B->k = 2.0f - 1.94f * p[P_RESO];
+		B->envAmt = p[P_ENVAMT];
+		int w127 = (int)(p[P_WAVE] * 127.0f + 0.5f);
+		B->ratio = FM_RATIO[w127 * 12 / 128];                 // FM: WAVE picks the modulator's ratio
+		B->depth = p[P_ENVAMT] * 127.0f * 1548.0f / 65536.0f; // FM: up to 3 cycles of index
+		B->dxi = w127 * 32 / 128;                             // DX: WAVE picks the patch
+		B->fmAmt = (int)(p[P_ENVAMT] * 127.0f + 0.5f);        // DX: ENV is the modulators' level
+	}
+
 	// --- voices
 	for (int vi = 0; vi < NVOICES; vi++) {
 		Voice* v = &voices[vi];
 		if (!v->active) continue;
+		const Bank* B = &bk[v->bank];
 
 		v->drift += (v->driftT - v->drift) * 0.002f;
 		if ((xr() & 511) == 0) v->driftT = frand() * 0.0015f;
 
 		const float f = v->freq * v->slop * (1.0f + v->drift) * bendR;
-		const float dt1 = f / SR, dt2 = dt1 * detR, dt3 = dt1 * 0.5f;
+		const float dt1 = f / SR, dt2 = dt1 * B->detR, dt3 = dt1 * 0.5f;
+		const float wave = B->wave, sub = B->sub, sus = B->sus;
+		const float gL = v->gL * 0.2f * v->amp, gR = v->gR * 0.2f * v->amp;
+
+		if (B->eng == ENG_DX) {   // DX: MSFA's note with its own envelopes (no filter, no ours); it ends once let go and faded
+			int32_t dxo[DX_N];
+			float pk = 0.0f;
+			for (int b0 = 0; b0 < n; b0 += DX_N) {
+				fs_dx_block((u32)vi, (u32)B->dxi, v->note, v->stage == 2, bend12, (u32)B->fmAmt, dxo);
+				int m = n - b0 < DX_N ? n - b0 : DX_N;
+				for (int i = 0; i < m; i++) {
+					float y = (float)dxo[i] * (1.0f / 67108864.0f);
+					float ay = fabsf(y); if (ay > pk) pk = ay;
+					synL[b0 + i] += y * gL; synR[b0 + i] += y * gR;
+				}
+			}
+			v->env = (v->stage == 2 && pk < 0.0006f) ? 0.0f : 1.0f;
+			if (v->gate > 0.0f) { v->gate -= (float)n; if (v->gate <= 0.0f && v->stage != 2) { v->stage = 2; v->id = -1; } }
+			if (v->stage == 2 && v->env < 0.0003f) { v->active = 0; v->id = -1; }
+			continue;
+		}
 
 		float kt = sqrtf(f / 261.6f);
-		float fc = cutBase * kt * exp2f(envAmt * 6.5f * v->env + cutmod * 2.0f);
+		float fc = B->cutBase * kt * exp2f(B->envAmt * 6.5f * v->env + cutmod * 2.0f);
 		fc *= exp2f(v->bright);
 		fc = fc < 20.0f ? 20.0f : (fc > 13000.0f ? 13000.0f : fc);
 		const float g = tanf(PI_F * fc / SR);
-		const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
+		const float a1 = 1.0f / (1.0f + g * (g + B->k)), a2 = g * a1, a3 = g * a2;
 
 		float env = v->env, ic1 = v->ic1, ic2 = v->ic2;
-		float p1 = v->ph1, p2 = v->ph2, p3 = v->ph3;
+		float p1 = v->ph1, p2 = v->ph2, p3 = v->ph3, p4 = v->ph4, p5 = v->ph5;
 		const int stage = v->stage;
 		int st = stage;
-		const float gL = v->gL * 0.2f * v->amp, gR = v->gR * 0.2f * v->amp;
-		const float aCv = (v->atkMul == 1.0f) ? aC : 1.0f - expf(-1.0f / (att * v->atkMul * SR));
-		const float rCv = (v->relMul == 1.0f) ? rC : expf(-1.0f / (rel * v->relMul * SR));
+		const float aCv = (v->atkMul == 1.0f) ? B->aC : 1.0f - expf(-1.0f / (B->att * v->atkMul * SR));
+		const float rCv = (v->relMul == 1.0f) ? B->rC : expf(-1.0f / (B->rel * v->relMul * SR));
+		const float dC = B->dC;
+		const bool fm = B->eng == ENG_FM;
+		const float dt4 = dt1 * B->ratio, dt5 = dt2 * B->ratio, idx0 = B->depth;
 
 		for (int i = 0; i < n; i++) {
 			if (st == 0) { env += (1.25f - env) * aCv; if (env >= 1.0f) { env = 1.0f; st = 1; } }
 			else if (st == 1) env += (sus - env) * dC;
 			else env *= rCv;
 
-			float s1 = 2.0f * p1 - 1.0f - blep(p1, dt1);
-			float q1 = p1 + pw; if (q1 >= 1.0f) q1 -= 1.0f;
-			float u1 = s1 - (2.0f * q1 - 1.0f - blep(q1, dt1));
-			float s2 = 2.0f * p2 - 1.0f - blep(p2, dt2);
-			float q2 = p2 + pw; if (q2 >= 1.0f) q2 -= 1.0f;
-			float u2 = s2 - (2.0f * q2 - 1.0f - blep(q2, dt2));
-			float o = 0.5f * ((s1 + (u1 - s1) * wave) + (s2 + (u2 - s2) * wave));
-			float tri = 4.0f * fabsf(p3 - 0.5f) - 1.0f;
-			float x = o + tri * sub;
+			float x;
+			if (fm) {   // two sine carriers, each with a sine modulator (the index follows the envelope); a sine sub
+				float idx = idx0 * (0.25f + 0.75f * env);
+				float o = 0.5f * (sin1(p1 + sin1(p4) * idx) + sin1(p2 + sin1(p5) * idx));
+				x = o + sin1(p3) * sub;
+				p4 += dt4; if (p4 >= 1.0f) p4 -= 1.0f;
+				p5 += dt5; if (p5 >= 1.0f) p5 -= 1.0f;
+			} else {
+				float s1 = 2.0f * p1 - 1.0f - blep(p1, dt1);
+				float q1 = p1 + pw; if (q1 >= 1.0f) q1 -= 1.0f;
+				float u1 = s1 - (2.0f * q1 - 1.0f - blep(q1, dt1));
+				float s2 = 2.0f * p2 - 1.0f - blep(p2, dt2);
+				float q2 = p2 + pw; if (q2 >= 1.0f) q2 -= 1.0f;
+				float u2 = s2 - (2.0f * q2 - 1.0f - blep(q2, dt2));
+				float o = 0.5f * ((s1 + (u1 - s1) * wave) + (s2 + (u2 - s2) * wave));
+				float tri = 4.0f * fabsf(p3 - 0.5f) - 1.0f;
+				x = o + tri * sub;
+			}
 
 			float v3 = x - ic2;
 			float v1 = a1 * ic1 + a2 * v3;
@@ -312,7 +379,7 @@ static void render_block(s16* out, int n) {
 			p3 += dt3; if (p3 >= 1.0f) p3 -= 1.0f;
 		}
 		v->env = env; v->ic1 = ic1; v->ic2 = ic2;
-		v->ph1 = p1; v->ph2 = p2; v->ph3 = p3;
+		v->ph1 = p1; v->ph2 = p2; v->ph3 = p3; v->ph4 = p4; v->ph5 = p5;
 		if (v->stage == stage) v->stage = st; // don't clobber a release from note-off
 		if (v->gate > 0.0f) { v->gate -= (float)n; if (v->gate <= 0.0f && v->stage != 2) { v->stage = 2; v->id = -1; } }
 		if (v->stage == 2 && env < 0.0003f) { v->active = 0; v->id = -1; }

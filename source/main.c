@@ -7,13 +7,17 @@
 #include <math.h>
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <stddef.h>
+#include <time.h>
 #include "synth.h"
 #include "engine.h"
 #include "genie_ui.h"
 #include "fx.h"
 #include "rec.h"
+#include "wifimidi.h"
 
 #define TWO_PI_F 6.28318531f
+#define APP_NAME "Faded Signal 3DS"
 
 // ---------------------------------------------------------------- audio
 #define FRAMES 256
@@ -87,16 +91,7 @@ static void audio_stop(void) {
 }
 
 // ---------------------------------------------------------------- music data
-static const Preset presets[] = {
-	//  name             wave  det   cut   reso  env   att   rel   wob   age   space   sub   chor  sus   dec   bpm
-	{ "Faded Pad",     { 0.20, 0.55, 0.45, 0.15, 0.35, 0.55, 0.60, 0.55, 0.40, 0.60 }, 0.25, 0.85, 0.80, 1.5, 84 },
-	{ "Tape Lead",     { 0.60, 0.25, 0.50, 0.35, 0.45, 0.08, 0.35, 0.70, 0.35, 0.45 }, 0.30, 0.50, 0.70, 0.8, 90 },
-	{ "Hexagon Bells", { 1.00, 0.15, 0.60, 0.20, 0.55, 0.00, 0.55, 0.40, 0.30, 0.70 }, 0.10, 0.60, 0.00, 0.7, 80 },
-	{ "Sunday Organ",  { 0.85, 0.10, 0.55, 0.05, 0.10, 0.03, 0.20, 0.50, 0.50, 0.40 }, 0.50, 0.65, 1.00, 1.0, 86 },
-	{ "Broken VHS",    { 0.30, 0.70, 0.35, 0.45, 0.60, 0.20, 0.50, 1.00, 0.85, 0.55 }, 0.20, 1.00, 0.75, 1.2, 76 },
-	{ "Low Sun Bass",  { 0.50, 0.20, 0.25, 0.40, 0.50, 0.00, 0.25, 0.30, 0.40, 0.15 }, 0.80, 0.20, 0.50, 0.4, 88 },
-};
-#define NPRESETS (int)(sizeof(presets) / sizeof(presets[0]))
+// (the sounds: presets.c, the FM-1 version's list)
 
 typedef struct { const char* name; int iv[7]; int n; } Scale;
 static const Scale scales[] = {
@@ -122,6 +117,12 @@ static const Scale scales[] = {
 #define NSCALES (int)(sizeof(scales) / sizeof(scales[0]))
 static const char* noteNames[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
 static const char* paramNames[P_COUNT] = { "WAVE", "DETUNE", "CUTOFF", "RESO", "ENV", "ATTACK", "RELEASE", "WOBBLE", "AGE", "SPACE" };
+// the sliders' names for the sound's engine: FM's WAVE is the ratio and ENV the depth; DX's WAVE the patch
+static const char* sliderName(int i) {
+	if (g_eng == ENG_FM) { if (i == P_WAVE) return "RATIO"; if (i == P_ENVAMT) return "FM"; }
+	if (g_eng == ENG_DX) { if (i == P_WAVE) return "PATCH"; if (i == P_ENVAMT) return "MOD"; }
+	return paramNames[i];
+}
 
 // play buttons, in "around the pad" order: left hand = degrees 1-4, right hand = 5-8
 static const u32 playKeys[8] = { KEY_DDOWN, KEY_DLEFT, KEY_DUP, KEY_DRIGHT, KEY_B, KEY_Y, KEY_X, KEY_A };
@@ -133,6 +134,11 @@ static int tab = TAB_HEX;
 static int presetIdx = 0, scaleIdx = 0, rootKey = 2, octave = 3;
 static bool chordMode = false, sustain = false, beatOn = false;
 static bool audioOk = false;
+
+// MIDI over Wi-Fi (kept in settings.dat): IN 0 = OMNI or 1..16; the keys' OUT 0 = as IN (1 on OMNI) or 1..16
+static int midiIn = 0, midiOut = 0;
+static bool wifiOn = false;
+static int midi_out_ch(void) { return (midiOut ? midiOut : (midiIn ? midiIn : 1)) - 1; }
 
 // ---------------------------------------------------------------- note bookkeeping (HEX tab)
 #define TOUCH_ID 200
@@ -149,6 +155,7 @@ static int recLastStep = -1, recLastTrack = -1, recFlash = 0;
 static void noteOff(int id) {
 	if (idNote[id] < 0) return;
 	held[idNote[id]]--;
+	wm_send((u8)(0x80 | midi_out_ch()), (u8)idNote[id], 0);
 	idNote[id] = -1;
 	synth_note_off(id);
 	seqrec_off(id);
@@ -159,8 +166,46 @@ static void noteOn(int id, int note) {
 	idNote[id] = note;
 	held[note]++;
 	synth_note_on(id, note);
+	wm_send((u8)(0x90 | midi_out_ch()), (u8)note, 100);
 	seqrec_on(id, note);
 }
+
+// MIDI in (Wi-Fi): notes play the keys' sound (and SEQ REC hears them); the sustain pedal, pitch bend, the mod
+// wheel (the filter, as the Circle Pad's up/down) and volume (CC 7: the keys' level)
+#define MIDI_ID0 1000
+static int midiHeld[128];
+static float midiBend = 0.0f, midiMod = 0.0f;
+static bool midiSus = false;
+static void midi_in(const u8* m) {
+	u8 st = m[0];
+	if (st >= 0xF0) return;
+	if (midiIn && (st & 0x0F) != midiIn - 1) return;
+	int type = st & 0xF0, d1 = m[1] & 0x7F, d2 = m[2] & 0x7F;
+	if (type == 0x90 && d2 > 0) {
+		if (midiHeld[d1]) { synth_note_off(MIDI_ID0 + d1); seqrec_off(MIDI_ID0 + d1); held[d1]--; }
+		midiHeld[d1] = 1; held[d1]++;
+		synth_note_on(MIDI_ID0 + d1, d1);
+		seqrec_on(MIDI_ID0 + d1, d1);
+	} else if (type == 0x80 || type == 0x90) {
+		if (!midiHeld[d1]) return;
+		midiHeld[d1] = 0; held[d1]--;
+		synth_note_off(MIDI_ID0 + d1);
+		seqrec_off(MIDI_ID0 + d1);
+	} else if (type == 0xE0) {
+		midiBend = (((d2 << 7) | d1) - 8192) / 8192.0f * 2.0f;
+	} else if (type == 0xB0) {
+		if (d1 == 64) { bool on = d2 >= 64; if (on != midiSus) { midiSus = on; synth_sustain(on); } }
+		else if (d1 == 1) midiMod = d2 / 127.0f;
+		else if (d1 == 7) g_live_amp = (d2 / 127.0f) * (d2 / 127.0f) * 1.6f;
+		else if (d1 == 123 || d1 == 120) {
+			for (int n = 0; n < 128; n++) if (midiHeld[n]) { midiHeld[n] = 0; held[n]--; synth_note_off(MIDI_ID0 + n); }
+		}
+	}
+}
+
+// MIDI out of the groove (the audio thread): straight to the Wi-Fi queue
+static void groove_midi_out(uint8_t st, uint8_t d1, uint8_t d2) { wm_send_audio(st, d1, d2); }
+static void groove_midi_rt(uint8_t st) { wm_send_audio(st, 0, 0); }
 
 static int degreeNote(int d) {
 	const Scale* s = &scales[scaleIdx];
@@ -187,6 +232,7 @@ static void loadPreset(int i) {
 	const Preset* p = &presets[i];
 	for (int k = 0; k < P_COUNT; k++) g_param[k] = p->p[k];
 	g_sub = p->sub; g_chorus = p->chorus; g_sus = p->sus; g_decay = p->decay; g_bpm = p->bpm;
+	g_eng = p->eng;
 }
 
 static void syncScaleToGroove(void) {
@@ -215,6 +261,7 @@ static const u32 TRACKC[NUM_TRACKS] = {
 	RGBA(0x8f, 0xa8, 0x76, 0xff), // PERC  sage
 	RGBA(0xe3, 0x9b, 0x57, 0xff), // HEX   sun orange
 	RGBA(0xb3, 0x8b, 0xb0, 0xff), // CHORD faded mauve
+	RGBA(0x8d, 0x9f, 0xc9, 0xff), // FM    dusk blue
 };
 
 static u32 dimmed(u32 c, float k) {
@@ -242,9 +289,14 @@ static int lastStep = -1;
 // ---------------------------------------------------------------- groove state
 #define SAVE_DIR   "sdmc:/3ds/fadedsignal"
 #define SAVE_PATH  "sdmc:/3ds/fadedsignal/groove.gbx"
-#define SAVE_MAGIC 0x34475346u  // "FSG4" (64 steps, note lengths, kits, played chords)
+#define SONG_DIR   "sdmc:/3ds/fadedsignal/songs"
+#define KIT_DIR    "sdmc:/3ds/fadedsignal/kit"
+#define SET_PATH   "sdmc:/3ds/fadedsignal/settings.dat"
+#define SAVE_MAGIC    0x35475346u  // "FSG5": 7 tracks, step settings, patterns A-D, the keys' sound
+#define SAVE_MAGIC_V4 0x34475346u  // "FSG4" (64 steps, note lengths, kits, played chords): loaded and converted
 #define SAVE_MAGIC_V3 0x33475346u  // "FSG3": loaded and converted
-#define P_LEN NUM_PARAMS          // 7th column on the GROOVE table: HEX/CHORD note length
+#define SET_MAGIC     0x31535346u  // "FSS1"
+#define NUM_SONGS 8
 #define MASTER_ROW NUM_TRACKS
 
 static GeniePage G;
@@ -260,80 +312,269 @@ static int statusFrames = 0;
 static void set_status(const char* msg) { snprintf(status, sizeof(status), "%s", msg); statusFrames = 150; }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-typedef struct { u32 magic; u32 size; Pattern pat; } SaveFile;
+// a song: the keys' sound, the key and scale, and all four patterns (groove.gbx is the one you're working on)
+typedef struct {
+	u32 magic, size;
+	int32_t preset, scale, root, octave, eng;
+	float param[P_COUNT], sub, chorus, sus, decay, bpm, live;
+	uint8_t cur, used, chain, rep;
+	Pattern bank[NUM_PATS];
+} Song;
+static Song songBuf;
 
-static void save_pattern(void) {
-	mkdir("sdmc:/3ds", 0777);
-	mkdir(SAVE_DIR, 0777);
-	SaveFile f = { SAVE_MAGIC, sizeof(Pattern), g_groove.pat };
-	FILE* fp = fopen(SAVE_PATH, "wb");
-	if (!fp) { set_status("SAVE FAILED"); return; }
-	bool ok = fwrite(&f, sizeof(f), 1, fp) == 1;
-	fclose(fp);
-	set_status(ok ? "SAVED TO SD" : "SAVE FAILED");
+static void song_capture(Song* s) {
+	memset(s, 0, sizeof(*s));
+	s->magic = SAVE_MAGIC; s->size = sizeof(Song);
+	s->preset = presetIdx; s->scale = scaleIdx; s->root = rootKey; s->octave = octave; s->eng = g_eng;
+	for (int k = 0; k < P_COUNT; k++) s->param[k] = g_param[k];
+	s->sub = g_sub; s->chorus = g_chorus; s->sus = g_sus; s->decay = g_decay; s->bpm = g_bpm; s->live = g_live_amp;
+	engine_pat_store(&g_groove);
+	s->cur = (u8)g_groove.cur; s->used = g_groove.used; s->chain = g_groove.chain; s->rep = g_groove.rep;
+	memcpy(s->bank, g_groove.bank, sizeof(s->bank));
 }
 
-// the FSG3 layout (before played chords), for loading older saves
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void song_apply(const Song* s) {
+	if (g_groove.playing) { engine_set_playing(&g_groove, false); svcSleepThread(30000000LL); }
+	presetIdx = clampi(s->preset, 0, NPRESETS - 1);
+	scaleIdx = clampi(s->scale, 0, NSCALES - 1); rootKey = clampi(s->root, 0, 11); octave = clampi(s->octave, 1, 6);
+	for (int k = 0; k < P_COUNT; k++) g_param[k] = clampf(s->param[k], 0, 1);
+	g_sub = clampf(s->sub, 0, 1); g_chorus = clampf(s->chorus, 0, 1); g_sus = clampf(s->sus, 0, 1);
+	g_decay = clampf(s->decay, 0.01f, 3.0f); g_bpm = clampf(s->bpm, 40, 240); g_live_amp = clampf(s->live, 0, 1.6f);
+	g_eng = clampi(s->eng, 0, ENG_COUNT - 1);
+	memcpy(g_groove.bank, s->bank, sizeof(g_groove.bank));
+	for (int p = 0; p < NUM_PATS; p++) engine_sanitize(&g_groove.bank[p]);
+	g_groove.cur = clampi(s->cur, 0, NUM_PATS - 1);
+	g_groove.used = (u8)(s->used | 1 << g_groove.cur);
+	g_groove.chain = (u8)clampi(s->chain, 0, NUM_PATS - 1);
+	g_groove.rep = (u8)clampi(s->rep, 1, 8);
+	g_groove.next = -1;
+	g_groove.pat = g_groove.bank[g_groove.cur];
+}
+
+static bool song_write(const char* path) {
+	mkdir("sdmc:/3ds", 0777); mkdir(SAVE_DIR, 0777); mkdir(SONG_DIR, 0777);
+	song_capture(&songBuf);
+	FILE* fp = fopen(path, "wb");
+	if (!fp) return false;
+	bool ok = fwrite(&songBuf, sizeof(songBuf), 1, fp) == 1;
+	fclose(fp);
+	return ok;
+}
+
+// the FSG4 / FSG3 layouts (6 tracks, one pattern), for loading older saves
+typedef struct {
+	uint8_t steps[NUM_STEPS]; uint8_t vel[NUM_STEPS];
+	int16_t locks[NUM_STEPS][NUM_PARAMS]; uint8_t len[NUM_STEPS];
+	uint8_t nv[NUM_STEPS]; int8_t iv[NUM_STEPS][CHORD_MAX];
+} TrackStepsV4;
+typedef struct {
+	TrackStepsV4 tr[6];
+	uint8_t params[6][NUM_PARAMS]; uint8_t mute[6];
+	uint16_t tempo; uint8_t swing, master, pages; uint8_t defLen[6]; uint8_t kit;
+} PatternV4;
 typedef struct {
 	uint8_t steps[NUM_STEPS]; uint8_t vel[NUM_STEPS];
 	int16_t locks[NUM_STEPS][NUM_PARAMS]; uint8_t len[NUM_STEPS];
 } TrackStepsV3;
 typedef struct {
-	TrackStepsV3 tr[NUM_TRACKS];
-	uint8_t params[NUM_TRACKS][NUM_PARAMS]; uint8_t mute[NUM_TRACKS];
-	uint16_t tempo; uint8_t swing, master, pages; uint8_t defLen[NUM_TRACKS]; uint8_t kit;
+	TrackStepsV3 tr[6];
+	uint8_t params[6][NUM_PARAMS]; uint8_t mute[6];
+	uint16_t tempo; uint8_t swing, master, pages; uint8_t defLen[6]; uint8_t kit;
 } PatternV3;
 
-static void load_pattern(void) {
-	FILE* fp = fopen(SAVE_PATH, "rb");
-	if (!fp) return;
+static void pattern_from_old(Pattern* P, const void* tracks, bool v4, const uint8_t (*params)[NUM_PARAMS], const uint8_t* mute,
+                             uint16_t tempo, uint8_t swing, uint8_t master, uint8_t pages, const uint8_t* defLen, uint8_t kit) {
+	engine_default_pattern(P);
+	memset(P->tr[M_FM].steps, 0, NUM_STEPS);   // (the FM track: new, empty)
+	for (int t = 0; t < 6; t++) {
+		TrackSteps* d = &P->tr[t];
+		if (v4) {
+			const TrackStepsV4* s = &((const TrackStepsV4*)tracks)[t];
+			memcpy(d->steps, s->steps, NUM_STEPS); memcpy(d->vel, s->vel, NUM_STEPS);
+			memcpy(d->locks, s->locks, sizeof(d->locks)); memcpy(d->len, s->len, NUM_STEPS);
+			memcpy(d->nv, s->nv, NUM_STEPS); memcpy(d->iv, s->iv, sizeof(d->iv));
+		} else {
+			const TrackStepsV3* s = &((const TrackStepsV3*)tracks)[t];
+			memcpy(d->steps, s->steps, NUM_STEPS); memcpy(d->vel, s->vel, NUM_STEPS);
+			memcpy(d->locks, s->locks, sizeof(d->locks)); memcpy(d->len, s->len, NUM_STEPS);
+			memset(d->nv, 0, NUM_STEPS);
+		}
+		memcpy(P->params[t], params[t], NUM_PARAMS);
+		P->mute[t] = mute[t];
+		P->defLen[t] = defLen[t];
+	}
+	P->tempo = tempo; P->swing = swing; P->master = master; P->pages = pages; P->kit = kit;
+	engine_sanitize(P);
+}
+
+// a song file (or groove.gbx): true if it loaded
+static bool song_read(const char* path, bool keepSound) {
+	FILE* fp = fopen(path, "rb");
+	if (!fp) return false;
 	u32 hdr[2];
+	bool ok = false;
 	if (fread(hdr, sizeof(hdr), 1, fp) == 1) {
-		if (hdr[0] == SAVE_MAGIC && hdr[1] == sizeof(Pattern)) {
-			static Pattern p;
-			if (fread(&p, sizeof(p), 1, fp) == 1) {
-				g_groove.pat = p;
-				engine_sanitize(&g_groove.pat);
-				set_status("PATTERN LOADED");
-			}
-		} else if (hdr[0] == SAVE_MAGIC_V3 && hdr[1] == sizeof(PatternV3)) {
-			static PatternV3 o;
-			if (fread(&o, sizeof(o), 1, fp) == 1) {
-				Pattern* P = &g_groove.pat;
-				memset(P, 0, sizeof(*P));
-				for (int t = 0; t < NUM_TRACKS; t++) {
-					memcpy(P->tr[t].steps, o.tr[t].steps, NUM_STEPS);
-					memcpy(P->tr[t].vel, o.tr[t].vel, NUM_STEPS);
-					memcpy(P->tr[t].locks, o.tr[t].locks, sizeof(o.tr[t].locks));
-					memcpy(P->tr[t].len, o.tr[t].len, NUM_STEPS);
+		if (hdr[0] == SAVE_MAGIC && hdr[1] == sizeof(Song)) {
+			fseek(fp, 0, SEEK_SET);
+			if (fread(&songBuf, sizeof(songBuf), 1, fp) == 1) {
+				if (keepSound) {   // (a groove only: the sound as it is)
+					Song cur; song_capture(&cur);
+					memcpy(&songBuf, &cur, offsetof(Song, cur));
 				}
-				memcpy(P->params, o.params, sizeof(o.params));
-				memcpy(P->mute, o.mute, sizeof(o.mute));
-				P->tempo = o.tempo; P->swing = o.swing; P->master = o.master; P->pages = o.pages;
-				memcpy(P->defLen, o.defLen, sizeof(o.defLen)); P->kit = o.kit;
-				engine_sanitize(P);
-				set_status("PATTERN LOADED");
+				song_apply(&songBuf); ok = true;
+			}
+		} else if ((hdr[0] == SAVE_MAGIC_V4 && hdr[1] == sizeof(PatternV4)) || (hdr[0] == SAVE_MAGIC_V3 && hdr[1] == sizeof(PatternV3))) {
+			static union { PatternV4 v4; PatternV3 v3; } o;
+			bool v4 = hdr[0] == SAVE_MAGIC_V4;
+			if (fread(&o, hdr[1], 1, fp) == 1) {
+				Pattern* P = &g_groove.pat;
+				if (v4) pattern_from_old(P, o.v4.tr, true, o.v4.params, o.v4.mute, o.v4.tempo, o.v4.swing, o.v4.master, o.v4.pages, o.v4.defLen, o.v4.kit);
+				else pattern_from_old(P, o.v3.tr, false, o.v3.params, o.v3.mute, o.v3.tempo, o.v3.swing, o.v3.master, o.v3.pages, o.v3.defLen, o.v3.kit);
+				g_groove.cur = 0; g_groove.used = 1; g_groove.next = -1;
+				for (int p = 0; p < NUM_PATS; p++) g_groove.bank[p] = *P;
+				ok = true;
 			}
 		}
 	}
 	fclose(fp);
+	return ok;
 }
 
-static bool isMelodic(int t) { return t == M_HEX || t == M_CHORD; }
+static void save_pattern(void) { set_status(song_write(SAVE_PATH) ? "SAVED TO SD" : "SAVE FAILED"); }
+static void load_pattern(void) { if (song_read(SAVE_PATH, false)) set_status("PATTERN LOADED"); }
 
-static void param_text(int t, int s, int p, char* out) {
-	if (p == P_LEN) {
-		if (!isMelodic(t)) { sprintf(out, "-"); return; }
-		sprintf(out, "%d", s >= 0 ? engine_note_len(&g_groove.pat, t, s) : g_groove.pat.defLen[t]);
-		return;
+// the app's settings: MIDI and Wi-Fi
+typedef struct { u32 magic; u8 midiIn, midiOut, wifi, pad; u8 ch[NUM_TRACKS]; u8 note[4]; u8 pad2[5]; } Settings;
+static void settings_save(void) {
+	Settings s; memset(&s, 0, sizeof(s));
+	s.magic = SET_MAGIC; s.midiIn = (u8)midiIn; s.midiOut = (u8)midiOut; s.wifi = wifiOn;
+	memcpy(s.ch, g_groove.midiCh, NUM_TRACKS); memcpy(s.note, g_groove.midiNote, 4);
+	mkdir("sdmc:/3ds", 0777); mkdir(SAVE_DIR, 0777);
+	FILE* fp = fopen(SET_PATH, "wb");
+	if (fp) { fwrite(&s, sizeof(s), 1, fp); fclose(fp); }
+}
+static void settings_load(void) {
+	Settings s;
+	FILE* fp = fopen(SET_PATH, "rb");
+	if (!fp) return;
+	if (fread(&s, sizeof(s), 1, fp) == 1 && s.magic == SET_MAGIC) {
+		midiIn = clampi(s.midiIn, 0, 16); midiOut = clampi(s.midiOut, 0, 16); wifiOn = s.wifi != 0;
+		for (int t = 0; t < NUM_TRACKS; t++) g_groove.midiCh[t] = (u8)clampi(s.ch[t], 0, 16);
+		for (int k = 0; k < 4; k++) g_groove.midiNote[k] = s.note[k] & 127;
 	}
-	int v = engine_param_get(&g_groove.pat, t, s, p);
-	if (engine_param_is_note(t, p)) engine_note_name(v, out);
-	else if (t == M_CHORD && p == P_SHAPE) {
-		if (s >= 0 && g_groove.pat.tr[t].nv[s]) snprintf(out, 10, "PLAYED");
+	fclose(fp);
+}
+
+// ---------------------------------------------------------------- SONGS (hold SELECT on GROOVE): 8 slots
+static bool songsOpen = false;
+static int songSel = 0, songConfirm = -1;
+static bool songExists[NUM_SONGS];
+static char songWhen[NUM_SONGS][24];
+static void song_path(int i, char* out, int n) { snprintf(out, n, SONG_DIR "/song%d.fss", i + 1); }
+static void songs_refresh(void) {
+	for (int i = 0; i < NUM_SONGS; i++) {
+		char p[80]; song_path(i, p, sizeof(p));
+		struct stat st;
+		songExists[i] = stat(p, &st) == 0;
+		songWhen[i][0] = 0;
+		if (songExists[i]) {
+			time_t t = st.st_mtime; struct tm* tm = gmtime(&t);
+			if (tm) strftime(songWhen[i], sizeof(songWhen[i]), "%Y-%m-%d %H:%M", tm);
+		}
+	}
+}
+static void songs_open(void) { songs_refresh(); songsOpen = true; songConfirm = -1; }
+
+static bool isMelodic(int t) { return engine_is_synth(t); }
+
+// ---------------------------------------------------------------- the GROOVE table's columns
+// tracks: PITCH DECAY COLOR SHAPE VOL PAN LEN | CHANCE VELO NUDGE RATCH SPEED MIDI NOTE/SOUND (two pages of 7)
+// With a step held, the step columns (CHANCE VELO NUDGE RATCH, and the locks) set that step; with none, the track's.
+enum { C_LEN = NUM_PARAMS, C_CHA, C_VELO, C_NUD, C_RAT, C_SPD, C_MIDI, C_NOTE, NUM_COLS };
+#define P_LEN C_LEN
+#define COLS_SHOWN 7
+static const char* COL_NAMES[NUM_COLS] = { "PITCH", "DECAY", "COLOR", "SHAPE", "VOL", "PAN", "LEN",
+                                           "CHANCE", "VELO", "NUDGE", "RATCH", "SPEED", "MIDI", "NOTE" };
+// the MASTER row: TEMPO SWING VOL KIT PATTERN CHAIN | REPEAT LIVE MIDI-IN MIDI-OUT WI-FI
+enum { MC_TEMPO, MC_SWING, MC_VOL, MC_KIT, MC_PAT, MC_CHAIN, MC_REP, MC_LIVE, MC_MIN, MC_MOUT, MC_WIFI, NUM_MCOLS };
+static const char* MCOL_NAMES[NUM_MCOLS] = { "TEMPO", "SWING", "VOL", "DRUM KIT", "PATTERN", "CHAIN",
+                                             "REPEAT", "LIVE", "MIDI IN", "MIDI OUT", "WI-FI MIDI" };
+static const int MCOL_W[NUM_MCOLS] = { 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 2 };
+#define MCOL_PAGE2 MC_REP
+static const char* CHAIN_NAMES[4] = { "OFF", "A-B", "A-C", "A-D" };
+static bool settingsDirty = false;
+
+static int col_page(int c) { return c >= COLS_SHOWN ? 1 : 0; }
+static int mcol_page(int c) { return c >= MCOL_PAGE2 ? 1 : 0; }
+
+static int live_level(void) { return clampi((int)(sqrtf(g_live_amp / 1.6f) * 127.0f + 0.5f), 0, 127); }
+
+// a cell's text, and whether a held step has its own value there
+static bool cell_text(int t, int s, int c, char* out) {
+	const Pattern* P = &g_groove.pat;
+	const TrackSteps* tr = &P->tr[t];
+	switch (c) {
+	case C_LEN:
+		if (!isMelodic(t)) { sprintf(out, "-"); return false; }
+		sprintf(out, "%d", s >= 0 ? engine_note_len(P, t, s) : P->defLen[t]);
+		return s >= 0 && tr->len[s] != 0;
+	case C_CHA:
+		engine_chance_text(s >= 0 && tr->cha[s] ? tr->cha[s] : P->lcha[t], out);
+		return s >= 0 && tr->cha[s] != 0;
+	case C_VELO:
+		if (s < 0) { sprintf(out, "-"); return false; }
+		sprintf(out, "%d", tr->vel[s]);
+		return tr->vel[s] != 100;
+	case C_NUD:
+		if (s < 0) { sprintf(out, "-"); return false; }
+		if (tr->nud[s]) sprintf(out, "%+d", tr->nud[s]); else sprintf(out, "0");
+		return tr->nud[s] != 0;
+	case C_RAT:
+		if (s < 0) { sprintf(out, "-"); return false; }
+		sprintf(out, "%dX", tr->rat[s] < 2 ? 1 : tr->rat[s]);
+		return tr->rat[s] > 1;
+	case C_SPD: sprintf(out, "%s", engine_speed_name(P->spd[t])); return false;
+	case C_MIDI:
+		if (g_groove.midiCh[t]) sprintf(out, "CH%d", g_groove.midiCh[t]); else sprintf(out, "OFF");
+		return false;
+	case C_NOTE:
+		if (t < M_HEX) { engine_note_name(g_groove.midiNote[t], out); return false; }
+		{
+			int pi = P->snd[t - M_HEX];
+			if (pi < 0) sprintf(out, "KEYS");
+			else { const char* n = presets[pi].name; if (!strncmp(n, "FM ", 3) || !strncmp(n, "DX ", 3)) n += 3; snprintf(out, 8, "%s", n); }
+		}
+		return false;
+	}
+	int v = engine_param_get(P, t, s, c);
+	if (engine_param_is_note(t, c)) engine_note_name(v, out);
+	else if (t == M_CHORD && c == P_SHAPE) {
+		if (s >= 0 && tr->nv[s]) snprintf(out, 10, "PLAYED");
 		else snprintf(out, 10, "%s", engine_chord_name(v));
 	}
 	else sprintf(out, "%d", v);
+	return s >= 0 && tr->locks[s][c] != LOCK_NONE;
+}
+
+static void mcell_text(int c, char* out) {
+	const Pattern* P = &g_groove.pat;
+	switch (c) {
+	case MC_TEMPO: sprintf(out, "%d", P->tempo); break;
+	case MC_SWING: sprintf(out, "%d", P->swing); break;
+	case MC_VOL: sprintf(out, "%d", P->master); break;
+	case MC_KIT: snprintf(out, 16, "%s", engine_kit_name(P->kit)); break;
+	case MC_PAT:
+		if (g_groove.next >= 0) sprintf(out, "%c>%c", 'A' + g_groove.cur, 'A' + g_groove.next);
+		else sprintf(out, "%c", 'A' + g_groove.cur);
+		break;
+	case MC_CHAIN: sprintf(out, "%s", CHAIN_NAMES[g_groove.chain & 3]); break;
+	case MC_REP: sprintf(out, "%dX", g_groove.rep); break;
+	case MC_LIVE: sprintf(out, "%d", live_level()); break;
+	case MC_MIN: if (midiIn) sprintf(out, "CH%d", midiIn); else sprintf(out, "OMNI"); break;
+	case MC_MOUT: if (midiOut) sprintf(out, "CH%d", midiOut); else sprintf(out, "AS IN"); break;
+	case MC_WIFI: sprintf(out, "%s", wifiOn ? wm_state_text() : "OFF"); break;
+	}
 }
 
 // ---------------------------------------------------------------- top screen
@@ -424,64 +665,103 @@ static void drawTopHex(void) {
 
 static void panel(void) { C2D_DrawRectSolid(6, 30, 0.63f, 388, 204, RGBA(0x2b, 0x22, 0x1d, 0xd8)); }
 
+static void drawSongs(void);
 static void drawTopSeq(void) {
-	char right[48];
-	snprintf(right, sizeof(right), "%s %d BPM  %d STEPS", g_groove.playing ? "PLAY" : "STOP",
+	char right[56];
+	snprintf(right, sizeof(right), "PAT %c  %s  %d BPM  %d", 'A' + g_groove.cur, g_groove.playing ? "PLAY" : "STOP",
 		g_groove.pat.tempo, engine_length(&g_groove.pat));
 	drawScenery();
 	drawVHS();
 	panel();
 	drawTitle(right);
+	if (songsOpen) { drawSongs(); return; }
 
-	const float x0 = 88, cw = 43, y0 = 54, rh = 21;
-	for (int p = 0; p <= P_LEN; p++)
-		txt(x0 + p * cw + cw / 2, 36, 0.4f, p == selParam ? CREAM : DIM, C2D_AlignCenter, "%s", p == P_LEN ? "LEN" : engine_param_name(p));
+	const float x0 = 88, cw = 43, y0 = 52, rh = 18;
+	const bool master = selTrack == MASTER_ROW;
+	const int page = master ? mcol_page(selParam) : col_page(selParam);
+	// the headers: the selected row's columns on this page
+	if (master) {
+		float cx = x0;
+		for (int c = page ? MCOL_PAGE2 : 0; c < (page ? NUM_MCOLS : MCOL_PAGE2); c++) {
+			float w = cw * MCOL_W[c];
+			txt(cx + w / 2, 36, 0.36f, c == selParam ? CREAM : DIM, C2D_AlignCenter, "%s", MCOL_NAMES[c]);
+			cx += w;
+		}
+	} else
+		for (int i = 0; i < COLS_SHOWN; i++) {
+			int c = page * COLS_SHOWN + i;
+			const char* nm = c == C_NOTE && selTrack >= M_HEX ? "SOUND" : COL_NAMES[c];
+			txt(x0 + i * cw + cw / 2, 36, 0.36f, c == selParam ? CREAM : DIM, C2D_AlignCenter, "%s", nm);
+		}
+	txt(24, 37, 0.34f, DIM, 0, "COLS %d/2", page + 1);
 
 	bool lockView = heldStep >= 0;
 	for (int t = 0; t <= MASTER_ROW; t++) {
 		float y = y0 + t * rh;
 		bool sel = t == selTrack;
 		if (sel) box(10, y - 1, 380, rh - 1, 0.64f, RGBA(0xef, 0xe3, 0xc8, 0x22));
+		u32 vc = sel ? CREAM : RGBA(0xcf, 0xc3, 0xa8, 0xff);
 		if (t < NUM_TRACKS) {
-			box(14, y + 3, 5, rh - 8, 0.65f, g_groove.pat.mute[t] ? dimmed(TRACKC[t], 0.35f) : TRACKC[t]);
-			txt(24, y + 2, 0.45f, sel ? CREAM : DIM, 0, "%s", engine_machine_name(t));
-			for (int p = 0; p <= P_LEN; p++) {
-				char v[12];
+			int tp = sel ? page : 0;   // (the other rows show their first page, or the page when it's the step page)
+			if (!sel && !master) tp = page;
+			box(14, y + 3, 5, rh - 7, 0.65f, g_groove.pat.mute[t] ? dimmed(TRACKC[t], 0.35f) : TRACKC[t]);
+			txt(24, y + 1, 0.42f, sel ? CREAM : DIM, 0, "%s", engine_machine_name(t));
+			for (int i = 0; i < COLS_SHOWN; i++) {
+				int c = tp * COLS_SHOWN + i;
+				char v[16];
 				int step = (lockView && heldTrack == t) ? heldStep : -1;
-				bool isLock = step >= 0 && (p == P_LEN ? (isMelodic(t) && g_groove.pat.tr[t].len[step] != 0)
-				                                       : g_groove.pat.tr[t].locks[step][p] != LOCK_NONE);
-				param_text(t, step, p, v);
-				float cx = x0 + p * cw;
-				if (sel && p == selParam) box(cx + 3, y, cw - 6, rh - 3, 0.66f, lockView ? dimmed(LOCKC, 0.4f) : CELLB);
-				txt(cx + cw / 2, y + 2, 0.4f, isLock ? LOCKC : (sel ? CREAM : RGBA(0xcf, 0xc3, 0xa8, 0xff)), C2D_AlignCenter, "%s", v);
+				bool isLock = cell_text(t, step, c, v);
+				float cx = x0 + i * cw;
+				if (sel && c == selParam) box(cx + 3, y, cw - 6, rh - 2, 0.66f, lockView ? dimmed(LOCKC, 0.4f) : CELLB);
+				txt(cx + cw / 2, y + 1, 0.38f, isLock ? LOCKC : vc, C2D_AlignCenter, "%s", v);
 			}
 		} else {
-			txt(24, y + 2, 0.45f, sel ? CREAM : DIM, 0, "MASTER");
-			const char* names[4] = { "TEMPO", "SWING", "VOL", "DRUM KIT" };
-			int vals[3] = { g_groove.pat.tempo, g_groove.pat.swing, g_groove.pat.master };
-			for (int p = 0; p < 3; p++) {
-				float cx = x0 + p * cw;
-				if (sel && p == selParam) box(cx + 3, y, cw - 6, rh - 3, 0.66f, CELLB);
-				txt(cx + cw / 2, y + 2, 0.4f, sel ? CREAM : RGBA(0xcf, 0xc3, 0xa8, 0xff), C2D_AlignCenter, "%d", vals[p]);
+			txt(24, y + 1, 0.42f, sel ? CREAM : DIM, 0, "MASTER");
+			int mp = master ? page : 0;
+			float cx = x0;
+			for (int c = mp ? MCOL_PAGE2 : 0; c < (mp ? NUM_MCOLS : MCOL_PAGE2); c++) {
+				float w = cw * MCOL_W[c];
+				char v[24]; mcell_text(c, v);
+				if (sel && c == selParam) box(cx + 3, y, w - 6, rh - 2, 0.66f, CELLB);
+				u32 col = vc;
+				if (c == MC_WIFI && wifiOn) col = wm_state() == WM_CONNECTED ? TEAL : (wm_state() == WM_FAILED || wm_state() == WM_NO_WIFI ? WARN : vc);
+				txt(cx + w / 2, y + 1, 0.38f, col, C2D_AlignCenter, "%s", v);
+				cx += w;
 			}
-			float kx = x0 + 3 * cw;
-			if (sel && selParam == 3) box(kx + 3, y, cw * 2 - 6, rh - 3, 0.66f, CELLB);
-			txt(kx + cw, y + 2, 0.4f, sel ? CREAM : RGBA(0xcf, 0xc3, 0xa8, 0xff), C2D_AlignCenter, "%s", engine_kit_name(g_groove.pat.kit));
-			if (sel) txt(x0 + 5 * cw + 6, y + 3, 0.38f, DIM, 0, "%s", names[selParam]);
 		}
 	}
 
 	float hy = y0 + (MASTER_ROW + 1) * rh + 2;
 	if (statusFrames > 0)
-		txt(14, hy, 0.46f, LOCKC, 0, "%s", status);
+		txt(14, hy, 0.44f, LOCKC, 0, "%s", status);
+	else if (master) {
+		if (selParam >= MC_MIN) {
+			if (!wifiOn) txt(14, hy, 0.38f, DIM, 0, "WI-FI MIDI: turn it on, then add the 3DS in rtpMIDI / Audio MIDI Setup");
+			else if (wm_state() == WM_CONNECTED) txt(14, hy, 0.38f, TEAL, 0, "CONNECTED to %s   (3DS %s)", wm_peer(), wm_ip());
+			else if (wm_ip()[0]) txt(14, hy, 0.38f, CREAM, 0, "WAITING: \"%s\" or %s port %d", APP_NAME, wm_ip(), WM_PORT);
+			else txt(14, hy, 0.38f, WARN, 0, "WI-FI MIDI: %s", wm_state_text());
+		} else if (selParam == MC_PAT || selParam == MC_CHAIN || selParam == MC_REP)
+			txt(14, hy, 0.38f, DIM, 0, "PATTERN changes at the pattern's end while playing; a new one starts as a copy");
+		else if (selParam == MC_KIT && g_groove.pat.kit == KIT_USER)
+			txt(14, hy, 0.38f, DIM, 0, "USER KIT: KICK/SNARE/METAL/PERC.wav in sd:/3ds/fadedsignal/kit");
+		else txt(14, hy, 0.38f, DIM, 0, "%s", MCOL_NAMES[selParam]);
+	}
 	else if (lockView)
-		txt(14, hy, 0.42f, LOCKC, 0, "STEP %d LOCKS (%s) - L/R sets %s, B+tap clears",
-			heldStep + 1, engine_machine_name(heldTrack), engine_param_name(selParam));
+		txt(14, hy, 0.4f, LOCKC, 0, "STEP %d (%s) - L/R sets %s, B+tap clears",
+			heldStep + 1, engine_machine_name(heldTrack), COL_NAMES[selParam]);
 	else if (rollMode)
-		txt(14, hy, 0.38f, DIM, 0, "ROLL %s: tap add/remove  drag = pitch & length  hold+ZL/ZR length", engine_machine_name(rollTrack));
+		txt(14, hy, 0.36f, DIM, 0, "ROLL %s: tap add/remove  drag = pitch & length  hold+ZL/ZR length", engine_machine_name(rollTrack));
+	else if (selParam == C_NOTE && isMelodic(selTrack)) {
+		int pi = g_groove.pat.snd[selTrack - M_HEX];
+		txt(14, hy, 0.4f, DIM, 0, "%s SOUND: %s", engine_machine_name(selTrack), pi < 0 ? "the HEX tab's (KEYS)" : presets[pi].name);
+	}
+	else if (selParam >= C_CHA && selParam <= C_RAT)
+		txt(14, hy, 0.38f, DIM, 0, "%s: hold a step + L/R for that step%s", COL_NAMES[selParam], selParam == C_CHA ? "; none = the track's" : "");
+	else if (selParam >= C_SPD)
+		txt(14, hy, 0.38f, DIM, 0, "%s", selParam == C_SPD ? "SPEED: the track's own rate" : selParam == C_MIDI ? "MIDI: this track's notes out on Wi-Fi MIDI" : "NOTE: the drum's MIDI note");
 	else if (selTrack < NUM_TRACKS)
-		txt(14, hy, 0.42f, DIM, 0, "%s: %s", engine_machine_name(selTrack), engine_machine_hint(selTrack));
-	txt(14, 218, 0.37f, DIM, 0, "A play  Y hear  X mute  L/R value  step+L/R lock  step+ZL/ZR len  START genie");
+		txt(14, hy, 0.4f, DIM, 0, "%s: %s", engine_machine_name(selTrack), engine_machine_hint(selTrack));
+	txt(14, 220, 0.35f, DIM, 0, "A play  Y hear  X mute  L/R value  </> columns  step+L/R step  hold SEL songs");
 }
 
 static void drawTopGenie(void) {
@@ -616,7 +896,7 @@ static void drawBottomHex(void) {
 	for (int i = 0; i < P_COUNT; i++) {
 		float x, y, w; sliderRect(i, &x, &y, &w);
 		u32 fill = (i < 5) ? ORANGE : TEAL;
-		txt(x - 50, y + 2, 0.4f, touchSlider == i ? CREAM : DIM, 0, "%s", paramNames[i]);
+		txt(x - 50, y + 2, 0.4f, touchSlider == i ? CREAM : DIM, 0, "%s", sliderName(i));
 		box(x, y + 4, w, 11, 0.2f, CELLB);
 		box(x, y + 4, w * g_param[i], 11, 0.3f, fill);
 		box(x + w * g_param[i] - 1, y + 2, 2, 15, 0.4f, CREAM);
@@ -747,7 +1027,7 @@ static void enter_genie(void) {
 #define GX 40
 #define GY 48
 #define CW 17
-#define RH 28
+#define RH 24
 #define PLAY_X 4
 #define PLAY_W 56
 #define GENIE_BTN_X 244
@@ -757,6 +1037,8 @@ static void enter_genie(void) {
 #define ROLL_ROWS 24
 #define ROLL_RH 7
 #define MID_X 150         // header middle button: kit (steps) / track (roll)
+#define PAT_X 63          // the pattern button
+#define PAT_W 84
 #define MID_W 88
 
 static int viewPage = 0;
@@ -782,6 +1064,9 @@ static void grow_pages(void) {
 		memcpy(&tr->nv[dst], &tr->nv[src], PAGE_STEPS);
 		memcpy(&tr->iv[dst], &tr->iv[src], sizeof(tr->iv[0]) * PAGE_STEPS);
 		memcpy(&tr->locks[dst], &tr->locks[src], sizeof(tr->locks[0]) * PAGE_STEPS);
+		memcpy(&tr->cha[dst], &tr->cha[src], PAGE_STEPS);
+		memcpy(&tr->nud[dst], &tr->nud[src], PAGE_STEPS);
+		memcpy(&tr->rat[dst], &tr->rat[src], PAGE_STEPS);
 	}
 	P->pages++;
 }
@@ -804,6 +1089,7 @@ static void clear_step(TrackSteps* tr, int s) {
 	tr->vel[s] = 100;
 	tr->len[s] = 0;
 	tr->nv[s] = 0;
+	engine_clear_stx(tr, s);
 }
 
 // ---------------------------------------------------------------- SEQ REC: live play -> GROOVE
@@ -1076,8 +1362,10 @@ static void drawBottomGroove(void) {
 	box(0, HDR_Y, 320, GY - HDR_Y - 3, 0.2f, CELL);
 	box(PLAY_X, HDR_Y + 2, PLAY_W, 21, 0.25f, g_groove.playing ? TEAL : CELLB);
 	txt(PLAY_X + PLAY_W / 2, HDR_Y + 5, 0.46f, CREAM, C2D_AlignCenter, g_groove.playing ? "STOP" : "PLAY");
-	txt(68, HDR_Y + 1, 0.42f, CREAM, 0, "%d BPM", g_groove.pat.tempo);
-	txt(68, HDR_Y + 13, 0.36f, DIM, 0, "SWING %d%%", g_groove.pat.swing);
+	box(PAT_X, HDR_Y + 2, PAT_W, 21, 0.25f, g_groove.next >= 0 ? dimmed(ORANGE, 0.6f) : CELLB);
+	if (g_groove.next >= 0) txt(PAT_X + PAT_W / 2, HDR_Y + 1, 0.42f, CREAM, C2D_AlignCenter, "< %c>%c >", 'A' + g_groove.cur, 'A' + g_groove.next);
+	else txt(PAT_X + PAT_W / 2, HDR_Y + 1, 0.42f, CREAM, C2D_AlignCenter, "< PAT %c >", 'A' + g_groove.cur);
+	txt(PAT_X + PAT_W / 2, HDR_Y + 13, 0.32f, DIM, C2D_AlignCenter, "%d BPM  %s", g_groove.pat.tempo, g_groove.chain ? CHAIN_NAMES[g_groove.chain & 3] : "");
 	if (rollMode && !genieMode) {
 		box(MID_X, HDR_Y + 2, MID_W, 21, 0.25f, dimmed(TRACKC[rollTrack], 0.7f));
 		txt(MID_X + MID_W / 2, HDR_Y + 5, 0.42f, CREAM, C2D_AlignCenter, "< %s >", engine_machine_name(rollTrack));
@@ -1121,13 +1409,17 @@ static void grooveTouch(u32 kDown, u32 kHeld, u32 kUp) {
 		if (tp.py < TAB_H) return;
 		if (tp.py < GY - 3) {
 			if (in_box(tp, PLAY_X, HDR_Y, PLAY_W, 26)) toggle_play();
+			else if (in_box(tp, PAT_X, HDR_Y, PAT_W, 26)) {
+				int base = g_groove.next >= 0 ? g_groove.next : g_groove.cur;
+				engine_pat_pick(&g_groove, (base + (tp.px < PAT_X + PAT_W / 2 ? NUM_PATS - 1 : 1)) % NUM_PATS);
+			}
 			else if (in_box(tp, GENIE_BTN_X, HDR_Y, GENIE_BTN_W, 26)) {
 				if (genieMode) genieMode = false; else enter_genie();
 			} else if (in_box(tp, MID_X, HDR_Y, MID_W, 26)) {
-				if (roll) { rollTrack = rollTrack == M_HEX ? M_CHORD : M_HEX; selTrack = rollTrack; }
+				if (roll) { rollTrack = rollTrack == M_HEX ? M_CHORD : rollTrack == M_CHORD ? M_FM : M_HEX; selTrack = rollTrack; }
 				else {
 					bool left = tp.px < MID_X + MID_W / 2;
-					engine_apply_kit(&g_groove.pat, (g_groove.pat.kit + (left ? NUM_KITS - 1 : 1)) % NUM_KITS);
+					engine_apply_kit(&g_groove.pat, engine_kit_step(g_groove.pat.kit, left ? -1 : 1));
 					if (!g_groove.playing) engine_audition(&g_groove, M_KICK, -1);
 					set_status(engine_kit_name(g_groove.pat.kit));
 				}
@@ -1195,6 +1487,8 @@ static void grooveTouch(u32 kDown, u32 kHeld, u32 kUp) {
 		if (kHeld & KEY_B) {
 			for (int k = 0; k < NUM_PARAMS; k++) g_groove.pat.tr[row].locks[s][k] = LOCK_NONE;
 			g_groove.pat.tr[row].len[s] = 0;
+			g_groove.pat.tr[row].vel[s] = 100;
+			engine_clear_stx(&g_groove.pat.tr[row], s);
 			heldEdited = true;
 			set_status("LOCKS CLEARED");
 		}
@@ -1243,29 +1537,78 @@ static void grooveTouch(u32 kDown, u32 kHeld, u32 kUp) {
 static void edit_value(int d) {
 	Pattern* P = &g_groove.pat;
 	if (selTrack == MASTER_ROW) {
-		if (selParam == 0) P->tempo = (u16)clampi(P->tempo + d, 40, 240);
-		else if (selParam == 1) P->swing = (u8)clampi(P->swing + d, 50, 75);
-		else if (selParam == 2) P->master = (u8)clampi(P->master + d, 0, 127);
-		else if (selParam == 3) {
-			engine_apply_kit(P, (P->kit + (d > 0 ? 1 : NUM_KITS - 1)) % NUM_KITS);
+		switch (selParam) {
+		case MC_TEMPO: P->tempo = (u16)clampi(P->tempo + d, 40, 240); break;
+		case MC_SWING: P->swing = (u8)clampi(P->swing + d, 50, 75); break;
+		case MC_VOL: P->master = (u8)clampi(P->master + d, 0, 127); break;
+		case MC_KIT:
+			engine_apply_kit(P, engine_kit_step(P->kit, d > 0 ? 1 : -1));
 			if (!g_groove.playing) engine_audition(&g_groove, M_KICK, -1);
+			break;
+		case MC_PAT: {
+			int base = g_groove.next >= 0 ? g_groove.next : g_groove.cur;
+			engine_pat_pick(&g_groove, clampi(base + (d > 0 ? 1 : -1), 0, NUM_PATS - 1));
+			break; }
+		case MC_CHAIN: g_groove.chain = (u8)clampi(g_groove.chain + (d > 0 ? 1 : -1), 0, NUM_PATS - 1); break;
+		case MC_REP: g_groove.rep = (u8)clampi(g_groove.rep + (d > 0 ? 1 : -1), 1, 8); break;
+		case MC_LIVE: { float v = clampi(live_level() + d, 0, 127) / 127.0f; g_live_amp = v * v * 1.6f; break; }
+		case MC_MIN: midiIn = clampi(midiIn + (d > 0 ? 1 : -1), 0, 16); settingsDirty = true; break;
+		case MC_MOUT: midiOut = clampi(midiOut + (d > 0 ? 1 : -1), 0, 16); settingsDirty = true; break;
+		case MC_WIFI:
+			wifiOn = d > 0;
+			if (wifiOn) wm_start(APP_NAME); else wm_stop();
+			settingsDirty = true;
+			break;
 		}
 		return;
 	}
 	int t = selTrack, p = selParam;
-	if (p == P_LEN) {
+	bool step = heldStep >= 0 && heldTrack == t;
+	TrackSteps* tr = &P->tr[t];
+	switch (p) {
+	case C_LEN: {
 		if (!isMelodic(t)) return;
 		int maxLen = engine_length(P);
-		if (heldStep >= 0 && heldTrack == t) {
-			P->tr[t].len[heldStep] = (u8)clampi(engine_note_len(P, t, heldStep) + d, 1, maxLen);
-			P->tr[t].steps[heldStep] = 1;
+		if (step) {
+			tr->len[heldStep] = (u8)clampi(engine_note_len(P, t, heldStep) + d, 1, maxLen);
+			tr->steps[heldStep] = 1;
 			heldEdited = true;
 		} else P->defLen[t] = (u8)clampi(P->defLen[t] + d, 1, NUM_STEPS);
+		return; }
+	case C_CHA:
+		if (step) { tr->cha[heldStep] = (u8)clampi(tr->cha[heldStep] + d, 0, NUM_CHANCE - 1); tr->steps[heldStep] = 1; heldEdited = true; }
+		else P->lcha[t] = (u8)clampi(P->lcha[t] + d, 0, NUM_CHANCE - 1);
+		return;
+	case C_VELO:
+		if (!step) { set_status("VELO: hold a step"); return; }
+		tr->vel[heldStep] = (u8)clampi(tr->vel[heldStep] + d, 1, 127); tr->steps[heldStep] = 1; heldEdited = true;
+		if (!g_groove.playing) engine_audition(&g_groove, t, heldStep);
+		return;
+	case C_NUD:
+		if (!step) { set_status("NUDGE: hold a step"); return; }
+		tr->nud[heldStep] = (s8)clampi(tr->nud[heldStep] + (d > 0 ? 1 : -1), -NUDGE_MAX, NUDGE_MAX); tr->steps[heldStep] = 1; heldEdited = true;
+		return;
+	case C_RAT:
+		if (!step) { set_status("RATCH: hold a step"); return; }
+		tr->rat[heldStep] = (u8)clampi((tr->rat[heldStep] < 2 ? 1 : tr->rat[heldStep]) + (d > 0 ? 1 : -1), 1, RATCH_MAX);
+		if (tr->rat[heldStep] == 1) tr->rat[heldStep] = 0;
+		tr->steps[heldStep] = 1; heldEdited = true;
+		return;
+	case C_SPD: P->spd[t] = (u8)clampi(P->spd[t] + (d > 0 ? 1 : -1), 0, NUM_SPEEDS - 1); return;
+	case C_MIDI: g_groove.midiCh[t] = (u8)clampi(g_groove.midiCh[t] + (d > 0 ? 1 : -1), 0, 16); settingsDirty = true; return;
+	case C_NOTE:
+		if (t < M_HEX) { g_groove.midiNote[t] = (u8)clampi(g_groove.midiNote[t] + d, 0, 127); settingsDirty = true; return; }
+		{
+			int k = t - M_HEX, pi = P->snd[k] + (d > 0 ? 1 : -1);
+			if (pi < -1) pi = NPRESETS - 1;
+			if (pi >= NPRESETS) pi = -1;
+			P->snd[k] = (s8)pi;
+			if (!g_groove.playing) engine_audition(&g_groove, t, -1);
+		}
 		return;
 	}
 	int lo = engine_param_is_note(t, p) ? 24 : 0, hi = engine_param_is_note(t, p) ? 96 : 127;
-	if (heldStep >= 0 && heldTrack == t) {
-		TrackSteps* tr = &P->tr[t];
+	if (step) {
 		int cur = engine_param_get(P, t, heldStep, p);
 		tr->locks[heldStep][p] = (s16)clampi(cur + d, lo, hi);
 		if (t == M_CHORD && p == P_SHAPE) tr->nv[heldStep] = 0;   // a SHAPE lock replaces a played chord
@@ -1278,10 +1621,59 @@ static void edit_value(int d) {
 	if (!g_groove.playing) engine_audition(&g_groove, t, -1);
 }
 
+// SONGS: 8 slots on the top screen. Up/down pick, A save (a filled slot asks again), Y load, B close
+static void drawSongs(void) {
+	txt(20, 36, 0.5f, CREAM, 0, "SONGS");
+	txt(380, 38, 0.36f, DIM, C2D_AlignRight, "the sound, key, scale and patterns A-D");
+	for (int i = 0; i < NUM_SONGS; i++) {
+		float y = 56 + i * 18;
+		bool sel = i == songSel;
+		if (sel) box(14, y - 1, 372, 17, 0.64f, RGBA(0xef, 0xe3, 0xc8, 0x22));
+		txt(22, y, 0.42f, sel ? CREAM : DIM, 0, "SONG %d", i + 1);
+		if (songExists[i]) txt(110, y, 0.4f, sel ? CREAM : RGBA(0xcf, 0xc3, 0xa8, 0xff), 0, "%s", songWhen[i]);
+		else txt(110, y, 0.4f, DIM, 0, "- empty -");
+	}
+	if (songConfirm >= 0) txt(14, 202, 0.42f, LOCKC, 0, "SONG %d has a song: A again to save over it", songConfirm + 1);
+	else if (statusFrames > 0) txt(14, 202, 0.44f, LOCKC, 0, "%s", status);
+	txt(14, 220, 0.36f, DIM, 0, "UP/DOWN pick   A save   Y load   B close");
+}
+
+static void songsInput(u32 kDown, u32 kRep) {
+	if (kRep & KEY_DUP) { songSel = (songSel + NUM_SONGS - 1) % NUM_SONGS; songConfirm = -1; }
+	if (kRep & KEY_DDOWN) { songSel = (songSel + 1) % NUM_SONGS; songConfirm = -1; }
+	char p[80]; song_path(songSel, p, sizeof(p));
+	if (kDown & KEY_A) {
+		if (songExists[songSel] && songConfirm != songSel) songConfirm = songSel;
+		else {
+			songConfirm = -1;
+			bool ok = song_write(p);
+			if (ok) song_write(SAVE_PATH);
+			songs_refresh();
+			char m[40]; snprintf(m, sizeof(m), ok ? "SAVED SONG %d" : "SAVE FAILED", songSel + 1);
+			set_status(m);
+		}
+	}
+	if (kDown & KEY_Y) {
+		songConfirm = -1;
+		char m[40];
+		if (songExists[songSel] && song_read(p, false)) { syncScaleToGroove(); snprintf(m, sizeof(m), "LOADED SONG %d", songSel + 1); }
+		else snprintf(m, sizeof(m), "SONG %d IS EMPTY", songSel + 1);
+		set_status(m);
+	}
+	if (kDown & (KEY_B | KEY_START)) { songsOpen = false; songConfirm = -1; }
+}
+
+static u64 selDownAt;   // hold SELECT (0.6 s) on GROOVE: SONGS; a tap saves
+static bool selLong;
 static void seqInput(u32 kDown, u32 kRep, u32 kHeld) {
 	Pattern* P = &g_groove.pat;
+	if (kDown & KEY_SELECT) { selDownAt = svcGetSystemTick(); selLong = false; }
+	if ((kHeld & KEY_SELECT) && !selLong && !(kHeld & KEY_START) && svcGetSystemTick() - selDownAt > SYSCLOCK_ARM11 * 6 / 10) {
+		selLong = true; songs_open(); return;
+	}
+	if (songsOpen) { songsInput(kDown, kRep); return; }
 	if ((kDown & KEY_START) && !(kHeld & KEY_SELECT)) { enter_genie(); return; }
-	if ((kDown & KEY_SELECT) && !(kHeld & KEY_START)) save_pattern();
+	if ((hidKeysUp() & KEY_SELECT) && !selLong && !(kHeld & KEY_START)) { save_pattern(); if (settingsDirty) { settings_save(); settingsDirty = false; } }
 	if (kDown & KEY_A) toggle_play();
 	if ((kDown & KEY_Y) && selTrack < NUM_TRACKS) engine_audition(&g_groove, selTrack, heldStep >= 0 ? heldStep : -1);
 	if ((kDown & KEY_X) && selTrack < NUM_TRACKS) P->mute[selTrack] ^= 1;
@@ -1293,10 +1685,12 @@ static void seqInput(u32 kDown, u32 kRep, u32 kHeld) {
 		if (kRep & KEY_DUP)   selTrack = (selTrack + NUM_TRACKS) % (NUM_TRACKS + 1);
 		if (kRep & KEY_DDOWN) selTrack = (selTrack + 1) % (NUM_TRACKS + 1);
 	}
-	int nParams = selTrack == MASTER_ROW ? 4 : (isMelodic(selTrack) ? NUM_PARAMS + 1 : NUM_PARAMS);
+	int nParams = selTrack == MASTER_ROW ? NUM_MCOLS : NUM_COLS;
 	if (selParam >= nParams) selParam = nParams - 1;
 	if (kRep & KEY_DLEFT)  selParam = (selParam + nParams - 1) % nParams;
 	if (kRep & KEY_DRIGHT) selParam = (selParam + 1) % nParams;
+	if (selTrack != MASTER_ROW && selParam == C_LEN && !isMelodic(selTrack))   // (no LEN on a drum: past it)
+		selParam = (kRep & KEY_DLEFT) ? C_LEN - 1 : C_LEN + 1;
 	if (kRep & KEY_L) edit_value(-1);
 	if (kRep & KEY_R) edit_value(+1);
 	if (heldStep >= 0 && isMelodic(heldTrack)) {   // hold a HEX/CHORD note + ZL/ZR = length
@@ -1871,10 +2265,15 @@ int main(int argc, char** argv) {
 	memset(held, 0, sizeof(held));
 	synth_init();
 	engine_init(&g_groove);
+	engine_midi_out = groove_midi_out;
+	engine_midi_rt = groove_midi_rt;
 	genie_page_init(&G);
-	load_pattern();
+	settings_load();
+	engine_load_user_kit(KIT_DIR);
 	loadPreset(presetIdx);
+	load_pattern();   // (the last session: its sound too)
 	syncScaleToGroove();
+	if (wifiOn) wm_start(APP_NAME);
 	recOk = rec_init();
 	if (recOk) peaks = (u8*)calloc(g_rec_cap / PEAK_CHUNK + 2, 1);
 	audioOk = audio_start();
@@ -1919,9 +2318,10 @@ int main(int argc, char** argv) {
 			g_bend = 0; g_cutmod = 0;
 			if (cx != 0 || cy != 0) { g_fx_x[fxFocus] = 0.5f + cx * 0.5f; g_fx_y[fxFocus] = 0.5f + cy * 0.5f; }
 		} else {
-			g_bend = cx * 2.0f;
-			g_cutmod = cy;
+			g_bend = cx * 2.0f + midiBend;
+			g_cutmod = clampf(cy + midiMod, -1.0f, 1.0f);
 		}
+		{ u8 m[3]; for (int k = 0; k < 64 && wm_poll(m); k++) midi_in(m); }   // MIDI in (Wi-Fi)
 		fxSyncOn();
 		tapeTick();
 		syncScaleToGroove();
@@ -1955,6 +2355,8 @@ int main(int argc, char** argv) {
 		C3D_FrameEnd(0);
 	}
 
+	if (settingsDirty) settings_save();
+	wm_stop();
 	if (audioOk) audio_stop();
 	C2D_TextBufDelete(tbuf);
 	C2D_Fini();

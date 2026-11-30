@@ -89,7 +89,7 @@ int genie_generate(Genie *g, Engine *e, int track, uint32_t entropy) {
     if (genie_notes(&c, notes) < 0) return GR_BUSY;
     g->seeded = 1;
 
-    const bool melodic = (track == M_HEX || track == M_CHORD);
+    const bool melodic = engine_is_synth(track);
     TrackSteps work = e->pat.tr[track];
     g->undo = work; g->undo_track = track; g->undo_valid = 1;
 

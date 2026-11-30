@@ -10,15 +10,13 @@ enum {
 	P_COUNT
 };
 
-typedef struct {
-	const char* name;
-	float p[P_COUNT];
-	float sub;     // triangle sub-oscillator level
-	float chorus;  // Juno-style chorus amount
-	float sus;     // sustain level
-	float decay;   // decay time (s)
-	float bpm;
-} Preset;
+#include "presets.h"
+
+// the sounds a synth voice may play: 0 the keys' (g_param...), 1..3 the HEX, CHORD and FM tracks' own
+#define NUM_BANKS 4
+extern volatile int g_eng;                     // the keys' engine (ENG_ANALOG, ENG_FM, ENG_DX)
+extern volatile int g_lane_preset[NUM_BANKS];  // [1..3]: the track's preset, -1 = the keys' sound
+extern volatile float g_live_amp;              // the keys' level (the mixer's LIVE)
 
 // Shared state (written by UI thread, read by audio thread)
 extern volatile float g_param[P_COUNT];
